@@ -370,6 +370,30 @@ class ResourceManager: ObservableObject {
         }
     }
 
+    // MARK: - 清理新闻缓存（配图 + 音频分段）
+    /// 顺序很重要：先停下载队列 → 再删磁盘 → 最后清内存缓存
+    func clearNewsCache() async -> NewsCacheCleanResult {
+        // 1) 停掉图片下载队列，避免"边下边删"
+        let worker = imageWorkerTask
+        worker?.cancel()
+        pendingImageQueue.removeAll()
+        queuedImageKeys.removeAll()
+        await worker?.value          // 等 worker 退出（urlSession.download 会响应取消，很快）
+
+        // 2) 磁盘清理放后台线程
+        var result = await Task.detached(priority: .utility) {
+            NewsCacheCleaner.clearImages()
+        }.value
+        let audio = await Task.detached(priority: .utility) {
+            NewsCacheCleaner.clearAudioChunks()
+        }.value
+        result.merge(audio)
+
+        // 3) 内存里已解码的图片 / 正文排版缓存一并释放
+        ImageLoader.clearCache()
+        return result
+    }
+
     @discardableResult
     func waitForImages(timestamp: String, imageNames: [String], timeout: TimeInterval) async -> Bool {
         enqueueImageDownloads(timestamp: timestamp, imageNames: imageNames, priority: true)

@@ -76,6 +76,15 @@ class AppDelegate: NSObject, UIApplicationDelegate {
             print("📺 [预加载] 视频首页第一页已预热。")
         }
 
+        // ★ 启动清扫：上次播放途中被杀进程 / 崩溃遗留在 tmp 的音频分段
+        //   （刚启动时不可能有播放器，所以可以安全全删）
+        Task.detached(priority: .utility) {
+            let r = NewsCacheCleaner.clearAudioChunks()
+            if r.freedTotal > 0 {
+                print("🧹 [启动清扫] 清理音频残留 \(NewsCacheCleaner.format(r.freedTotal))")
+            }
+        }
+
         let tv = UITableView.appearance()
         tv.backgroundColor = .clear
         tv.separatorStyle = .none

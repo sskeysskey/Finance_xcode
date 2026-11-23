@@ -260,7 +260,12 @@ final class AudioRemoteCommandRouter {
 class AudioPlayerManager: NSObject, ObservableObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDelegate {
 
     // MARK: 低频 UI 状态（值不变不写）
-    @Published var isPlaybackActive = false
+    @Published var isPlaybackActive = false {
+        didSet {
+            guard oldValue != isPlaybackActive else { return }
+            AudioActivityGate.shared.set(ObjectIdentifier(self), active: isPlaybackActive)
+        }
+    }
     @Published var isPlaying = false
     @Published var isSynthesizing = false
     @Published var preferredVoiceIdentifiers: [String: String] = [:]
@@ -347,6 +352,7 @@ class AudioPlayerManager: NSObject, ObservableObject, AVSpeechSynthesizerDelegat
     }
 
     deinit {
+        AudioActivityGate.shared.set(ObjectIdentifier(self), active: false)
         observers.forEach { NotificationCenter.default.removeObserver($0) }
         progressTimer?.invalidate()
         watchdogTimer?.invalidate()
@@ -820,6 +826,7 @@ class AudioPlayerManager: NSObject, ObservableObject, AVSpeechSynthesizerDelegat
 
         switch event {
         case .failed(let message):
+            Self.removeFilesInBackground([writer.url])
             if retryChunk(index) { return }
             handleError(message)
 

@@ -1,6 +1,32 @@
 import SwiftUI
 import Combine
 
+// MARK: - 分类检索：筛选状态持久化
+struct FilterState: Codable, Equatable {
+    var category: String?
+    var type: String?
+    var year: Int?
+    var region: String?
+    var sort: VideoSortOption = .update
+}
+
+enum FilterStateStore {
+    private static let key = "GW_FilterState"
+
+    static func load() -> FilterState {
+        guard let d = UserDefaults.standard.data(forKey: key),
+              let s = try? JSONDecoder().decode(FilterState.self, from: d)
+        else { return FilterState() }
+        return s
+    }
+
+    static func save(_ s: FilterState) {
+        if let d = try? JSONEncoder().encode(s) {
+            UserDefaults.standard.set(d, forKey: key)
+        }
+    }
+}
+
 struct FilterView: View {
     @EnvironmentObject var data: VideoDataManager
     @EnvironmentObject var auth: AuthManager
@@ -25,6 +51,20 @@ struct FilterView: View {
 
     private var signature: String {
         "\(category ?? "")|\(type ?? "")|\(year.map(String.init) ?? "")|\(region ?? "")|\(sort.rawValue)|\(config.effectiveMaxYear ?? -1)|\(data.cacheEpoch)"
+    }
+
+    init() {
+        let s = FilterStateStore.load()
+        _category = State(initialValue: s.category)
+        _type     = State(initialValue: s.type)
+        _year     = State(initialValue: s.year)
+        _region   = State(initialValue: s.region)
+        _sort     = State(initialValue: s.sort)
+    }
+
+    /// 当前筛选条件的快照（只包含需要持久化的字段）
+    private var filterState: FilterState {
+        FilterState(category: category, type: type, year: year, region: region, sort: sort)
     }
 
     var body: some View {
@@ -66,6 +106,8 @@ struct FilterView: View {
         .navigationTitle(lang.t("分类检索", "Filter"))
         .task { await loadOptions() }
         .task(id: signature) { await reload() }
+        // ⭐ 任何筛选条件变化都写入存储（包括"重置"）
+        .onChangeCompat(of: filterState) { FilterStateStore.save($0) }
     }
 
     private func menu(_ title: String, options: [(String, String)],
@@ -76,7 +118,8 @@ struct FilterView: View {
             ForEach(options, id: \.0) { o in Button(o.1) { action(o.0) } }
         } label: {
             HStack(spacing: 4) {
-                Text(selected.flatMap { s in options.first { $0.0 == s }?.1 } ?? title).lineLimit(1)
+                Text(selected.flatMap { s in options.first { $0.0 == s }?.1 } ?? selected ?? title)
+                    .lineLimit(1)
                 Image(systemName: "chevron.down").font(.caption2)
             }
             .frame(minWidth: 84)
@@ -88,7 +131,15 @@ struct FilterView: View {
 
     private func loadOptions() async {
         guard let o = await data.filterOptions(userId: auth.userIdentifier) else { return }
-        types = o.types.sorted(); years = o.years.sorted(by: >); regions = o.regions.sorted()
+        types = o.types.sorted()
+        years = o.years.sorted(by: >)
+        regions = o.regions.sorted()
+
+        // ⭐ 恢复的值若已失效，清掉
+        if let t = type, !types.contains(t) { type = nil }
+        if let r = region, !regions.contains(r) { region = nil }
+        if let y = year, !years.contains(y) { year = nil }
+        if let y = year, let limit = config.effectiveMaxYear, y > limit { year = nil }
     }
 
     private func reload() async {

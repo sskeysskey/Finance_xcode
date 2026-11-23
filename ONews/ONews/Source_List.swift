@@ -134,6 +134,13 @@ struct UserProfileView: View {
     @State private var bulkDownloadErrorMessage = ""
     @State private var showSuccessToast = false
 
+    // ★ 清理缓存
+    @State private var cacheUsage: NewsCacheUsage?
+    @State private var isMeasuringCache = false
+    @State private var isClearingCache = false
+    @State private var showClearCacheConfirm = false
+    @State private var cacheToast: String?
+
     // 【新增】在线客服
     @ObservedObject private var supportManager = SupportChatManager.shared
     @State private var showSupportChat = false
@@ -284,6 +291,33 @@ struct UserProfileView: View {
                                 }
                             }
                         }
+                        Button {
+                            showClearCacheConfirm = true
+                        } label: {
+                            HStack {
+                                Image(systemName: "trash.circle.fill")
+                                    .foregroundColor(.red)
+                                VStack(alignment: .leading) {
+                                    Text(isGlobalEnglishMode ? "Clear Cache" : "清理缓存")
+                                        .foregroundColor(.primary)
+                                    Text(isGlobalEnglishMode
+                                         ? "Article images & temporary audio files"
+                                         : "文章配图、音频播报临时文件")
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                }
+                                Spacer()
+                                if isMeasuringCache || isClearingCache {
+                                    ProgressView()
+                                } else if let usage = cacheUsage {
+                                    Text(NewsCacheCleaner.format(usage.total))
+                                        .font(.subheadline)
+                                        .foregroundColor(.secondary)
+                                        .monospacedDigit()
+                                }
+                            }
+                        }
+                        .disabled(isClearingCache || isBulkDownloading || isDeletingAccount)
                         if !authManager.isSubscribed {
                             Toggle(isOn: $autoDeductPoints) {
                                 HStack {
@@ -301,15 +335,6 @@ struct UserProfileView: View {
                                 }
                             }
                             .tint(.blue)
-                        }
-                    }
-
-                    Section {
-                        NavigationLink {
-                            StorageCleanupView()
-                        } label: {
-                            Label(isGlobalEnglishMode ? "Storage & Cache" : "存储与缓存清理",
-                                systemImage: "externaldrive.badge.minus")
                         }
                     }
 
@@ -493,6 +518,7 @@ struct UserProfileView: View {
                 .task {
                     await supportManager.refresh(userId: supportUserId)
                 }
+                .task { await refreshCacheUsage() }
                 .fullScreenCover(isPresented: $showPrediction) {
                     NavigationStack {
                         PredictionEntryView(initialSource: predictionDefaultSource)
@@ -550,6 +576,15 @@ struct UserProfileView: View {
                     Button("OK", role: .cancel) { }
                 } message: {
                     Text(bulkDownloadErrorMessage)
+                }
+                .alert(isGlobalEnglishMode ? "Clear Cache?" : "清理缓存？",
+                       isPresented: $showClearCacheConfirm) {
+                    Button(isGlobalEnglishMode ? "Cancel" : "取消", role: .cancel) { }
+                    Button(isGlobalEnglishMode ? "Clear" : "清理", role: .destructive) {
+                        performClearCache()
+                    }
+                } message: {
+                    Text(clearCacheMessage)
                 }
                 .alert(isGlobalEnglishMode ? "Reset Source Order?" : "恢复默认顺序？",
                        isPresented: $showResetSourceOrderConfirm) {
@@ -623,11 +658,89 @@ struct UserProfileView: View {
                 }
                 .zIndex(100)
             }
+            if let text = cacheToast {
+                VStack {
+                    Spacer()
+                    HStack {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundColor(.green)
+                        Text(text)
+                            .foregroundColor(.primary)
+                            .fontWeight(.medium)
+                            .multilineTextAlignment(.leading)
+                    }
+                    .padding()
+                    .background(Color(UIColor.secondarySystemGroupedBackground))
+                    .cornerRadius(30)
+                    .shadow(radius: 10)
+                    .padding(.horizontal, 24)
+                    .padding(.bottom, 50)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+                .zIndex(100)
+            }
         }
     }
     
     private var appVersion: String {
         Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
+    }
+
+    // MARK: - 清理缓存
+    private var clearCacheMessage: String {
+        let en = isGlobalEnglishMode
+        let imgSize = NewsCacheCleaner.format(cacheUsage?.imageBytes ?? 0)
+        let audioSize = NewsCacheCleaner.format(cacheUsage?.audioBytes ?? 0)
+        if en {
+            return "Article images (\(imgSize)) and temporary audio files (\(audioSize)) will be removed.\n\nImages are re-downloaded automatically when you read an article again. Images saved via “Offline Image Download” are removed too, so they won’t be viewable offline until downloaded again.\n\nYour read history, subscriptions and articles are not affected."
+        }
+        return "将清除文章配图缓存（\(imgSize)）和音频播报临时文件（\(audioSize)）。\n\n配图会在你再次阅读文章时自动重新下载；通过「离线下载所有图片」保存的图片也会被清除，离线时将无法查看，需重新下载。\n\n不影响已读记录、订阅和文章内容。"
+    }
+
+    private func refreshCacheUsage() async {
+        isMeasuringCache = true
+        let usage = await Task.detached(priority: .utility) {
+            NewsCacheCleaner.measure()
+        }.value
+        cacheUsage = usage
+        isMeasuringCache = false
+    }
+
+    private func performClearCache() {
+        guard !isClearingCache else { return }
+        isClearingCache = true
+        Task { @MainActor in
+            let result = await resourceManager.clearNewsCache()
+            await refreshCacheUsage()
+            isClearingCache = false
+            ONewsHaptics.success()
+            showCacheToast(cacheResultText(result))
+        }
+    }
+
+    private func cacheResultText(_ r: NewsCacheCleanResult) -> String {
+        let en = isGlobalEnglishMode
+        var text: String
+        if r.freedTotal > 0 {
+            let s = NewsCacheCleaner.format(r.freedTotal)
+            text = en ? "Freed \(s)" : "已释放 \(s)"
+        } else {
+            text = en ? "Nothing to clear" : "没有需要清理的缓存"
+        }
+        if r.audioSkippedBecausePlaying {
+            text += en ? " (audio is playing; audio files skipped)" : "（音频播放中，已跳过音频文件）"
+        }
+        if r.failedCount > 0 {
+            text += en ? " (\(r.failedCount) items failed)" : "（\(r.failedCount) 项清理失败）"
+        }
+        return text
+    }
+
+    private func showCacheToast(_ text: String) {
+        withAnimation { cacheToast = text }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
+            withAnimation { cacheToast = nil }
+        }
     }
 
     // 【新增】执行删除账号
@@ -671,6 +784,7 @@ struct UserProfileView: View {
                 await MainActor.run {
                     isBulkDownloading = false
                     showSuccessToast = true
+                    Task { await refreshCacheUsage() }
                     // 2秒后隐藏 Toast
                     DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
                         withAnimation {
@@ -1972,98 +2086,5 @@ struct VideoSearchDestinationView: View {
     @EnvironmentObject var videoDataManager: OVideoDataManager
     var body: some View {
         VideoSearchTabView(dataManager: videoDataManager, autoFocus: true)
-    }
-}
-
-struct StorageCleanupView: View {
-    @EnvironmentObject var resourceManager: ResourceManager
-    @AppStorage("isGlobalEnglishMode") private var en = false
-
-    @State private var sizes: [CacheKind: Int64] = [:]
-    @State private var selected = Set(CacheKind.allCases)
-    @State private var isBusy = false
-    @State private var showConfirm = false
-    @State private var resultText: String?
-
-    private var selectedBytes: Int64 {
-        selected.reduce(Int64(0)) { $0 + (sizes[$1] ?? 0) }
-    }
-
-    var body: some View {
-        List {
-            Section {
-                ForEach(CacheKind.allCases) { kind in
-                    let size = sizes[kind] ?? 0
-                    if kind != .orphanHLS || size > 0 {
-                        Toggle(isOn: binding(for: kind)) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(kind.title(en: en))
-                                Text(kind.hint(en: en))
-                                    .font(.caption).foregroundColor(.secondary)
-                            }
-                        }
-                        .overlay(alignment: .trailing) { EmptyView() }
-                        .badge(sizeText(size))
-                    }
-                }
-            } footer: {
-                Text(en
-                     ? "Downloaded videos can be removed in Video → Downloads."
-                     : "已下载的视频请在「视频 → 下载管理」中删除，此处只清理无记录的残留文件。")
-            }
-
-            Section {
-                Button(role: .destructive) { showConfirm = true } label: {
-                    HStack {
-                        if isBusy { ProgressView() }
-                        Text(en ? "Clear Selected (\(sizeText(selectedBytes)))"
-                                : "清理所选（\(sizeText(selectedBytes))）")
-                    }
-                }
-                .disabled(isBusy || selectedBytes == 0)
-            }
-        }
-        .navigationTitle(en ? "Storage & Cache" : "存储与缓存清理")
-        .navigationBarTitleDisplayMode(.inline)
-        .task { await rescan() }
-        .alert(en ? "Clear Selected Items?" : "确认清理？", isPresented: $showConfirm) {
-            Button(en ? "Cancel" : "取消", role: .cancel) {}
-            Button(en ? "Clear" : "清理", role: .destructive) { Task { await runClean() } }
-        } message: {
-            Text(en ? "Offline article images will be removed and re-downloaded when needed."
-                    : "离线图片会被删除，阅读时会按需重新下载。")
-        }
-        .alert(en ? "Done" : "清理完成", isPresented: Binding(
-            get: { resultText != nil }, set: { if !$0 { resultText = nil } })
-        ) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text(resultText ?? "")
-        }
-    }
-
-    private func binding(for kind: CacheKind) -> Binding<Bool> {
-        Binding(
-            get: { selected.contains(kind) },
-            set: { on in
-                if on { selected.insert(kind) } else { selected.remove(kind) }
-            }
-        )
-    }
-
-    private func sizeText(_ bytes: Int64) -> String {
-        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
-    }
-
-    private func rescan() async {
-        sizes = await CacheCleanupManager.shared.scan(resourceManager: resourceManager)
-    }
-
-    private func runClean() async {
-        isBusy = true
-        let freed = await CacheCleanupManager.shared.clean(selected, resourceManager: resourceManager)
-        await rescan()
-        isBusy = false
-        resultText = (en ? "Freed " : "已释放 ") + sizeText(freed)
     }
 }
