@@ -11,6 +11,7 @@ enum NavigationTarget: Hashable {
     case videoModule   // 【新增】
     // ✅新增：视频搜索页
     case videoSearch
+    case videoCache        // ⭐ 新增：下载管理（个人中心"已下载的视频"跳转用）
 }
 
 // 【新增】定义一个环境变量，用于跨视图传递 NavigationPath
@@ -109,6 +110,7 @@ struct UserProfileView: View {
     // 【新增】获取 ResourceManager
     @EnvironmentObject var resourceManager: ResourceManager
     @Environment(\.dismiss) var dismiss
+    @Environment(\.appNavPath) private var appNavPath
     @EnvironmentObject var predictionSyncManager: PredictionSyncManager
     @State private var showPrediction = false
     @State private var predictionDefaultSource = "polymarket"
@@ -301,8 +303,8 @@ struct UserProfileView: View {
                                     Text(isGlobalEnglishMode ? "Clear Cache" : "清理缓存")
                                         .foregroundColor(.primary)
                                     Text(isGlobalEnglishMode
-                                         ? "Article images & temporary audio files"
-                                         : "文章配图、音频播报临时文件")
+                                         ? "Images, video covers, audio, temp files & broken video leftovers"
+                                         : "文章配图、视频封面、音频、临时文件及无效视频残留")
                                         .font(.caption)
                                         .foregroundColor(.secondary)
                                 }
@@ -318,6 +320,36 @@ struct UserProfileView: View {
                             }
                         }
                         .disabled(isClearingCache || isBulkDownloading || isDeletingAccount)
+
+                        // ⭐ 已下载的视频：只展示大小，引导去下载管理逐个删除
+                        if let usage = cacheUsage, usage.videoBytes > 0 {
+                            Button {
+                                openVideoDownloads()
+                            } label: {
+                                HStack {
+                                    Image(systemName: "film.stack.fill")
+                                        .foregroundColor(.purple)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(isGlobalEnglishMode ? "Downloaded Videos" : "已下载的视频")
+                                            .foregroundColor(.primary)
+                                        Text(isGlobalEnglishMode
+                                             ? "Tap to manage and delete one by one"
+                                             : "点击进入下载管理，可逐个删除")
+                                            .font(.caption)
+                                            .foregroundColor(.secondary)
+                                    }
+                                    Spacer()
+                                    Text(NewsCacheCleaner.format(usage.videoBytes))
+                                        .font(.subheadline)
+                                        .foregroundColor(.secondary)
+                                        .monospacedDigit()
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption)
+                                        .foregroundColor(.gray)
+                                }
+                            }
+                            .disabled(isClearingCache)
+                        }
                         if !authManager.isSubscribed {
                             Toggle(isOn: $autoDeductPoints) {
                                 HStack {
@@ -689,21 +721,46 @@ struct UserProfileView: View {
     // MARK: - 清理缓存
     private var clearCacheMessage: String {
         let en = isGlobalEnglishMode
-        let imgSize = NewsCacheCleaner.format(cacheUsage?.imageBytes ?? 0)
-        let audioSize = NewsCacheCleaner.format(cacheUsage?.audioBytes ?? 0)
-        if en {
-            return "Article images (\(imgSize)) and temporary audio files (\(audioSize)) will be removed.\n\nImages are re-downloaded automatically when you read an article again. Images saved via “Offline Image Download” are removed too, so they won’t be viewable offline until downloaded again.\n\nYour read history, subscriptions and articles are not affected."
+        let u = cacheUsage ?? NewsCacheUsage()
+        var lines: [String] = []
+        func add(_ zh: String, _ enText: String, _ bytes: Int64, extra: String = "") {
+            guard bytes > 0 else { return }
+            lines.append("• \(en ? enText : zh)：\(NewsCacheCleaner.format(bytes))\(extra)")
         }
-        return "将清除文章配图缓存（\(imgSize)）和音频播报临时文件（\(audioSize)）。\n\n配图会在你再次阅读文章时自动重新下载；通过「离线下载所有图片」保存的图片也会被清除，离线时将无法查看，需重新下载。\n\n不影响已读记录、订阅和文章内容。"
+        add("文章配图", "Article images", u.imageBytes)
+        add("音频播报临时文件", "Temporary audio files", u.audioBytes)
+        add("视频封面缓存", "Video cover cache", u.coverBytes)
+        add("网络缓存与残留临时文件", "Network cache & leftover temp files", u.networkBytes)
+        add("无效的视频残留文件（下载失败/中断遗留）", "Broken video leftovers (failed/interrupted downloads)",
+            u.videoJunkBytes)
+        if u.deadRecordCount > 0 {
+            lines.append(en ? "• \(u.deadRecordCount) invalid download record(s) will be removed"
+                            : "• \(u.deadRecordCount) 条文件已丢失的下载记录将被移除")
+        }
+        if lines.isEmpty {
+            lines.append(en ? "• Nothing to clear right now" : "• 当前没有可清理的内容")
+        }
+
+        let body = lines.joined(separator: "\n")
+        if en {
+            return "\(body)\n\nImages are re-downloaded when you read an article again. Images saved via “Offline Image Download” are removed too.\n\nYour downloaded videos, read history, subscriptions and articles are NOT affected. To delete downloaded videos, use Download Manager."
+        }
+        return "\(body)\n\n配图会在再次阅读文章时自动重新下载；通过「离线下载所有图片」保存的图片也会被清除，离线时需重新下载。\n\n不会影响已下载的视频、已读记录、订阅和文章内容。需要删除已下载视频，请在「下载管理」中操作。"
     }
 
     private func refreshCacheUsage() async {
         isMeasuringCache = true
-        let usage = await Task.detached(priority: .utility) {
-            NewsCacheCleaner.measure()
-        }.value
-        cacheUsage = usage
+        cacheUsage = await resourceManager.measureNewsCache()
         isMeasuringCache = false
+    }
+
+    /// 关闭个人中心，并在首页导航栈里推入下载管理
+    private func openVideoDownloads() {
+        let path = appNavPath
+        dismiss()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+            path?.wrappedValue.append(NavigationTarget.videoCache)
+        }
     }
 
     private func performClearCache() {
@@ -727,8 +784,20 @@ struct UserProfileView: View {
         } else {
             text = en ? "Nothing to clear" : "没有需要清理的缓存"
         }
+        if r.removedDeadRecords > 0 {
+            text += en ? " · removed \(r.removedDeadRecords) invalid record(s)"
+                       : "，移除 \(r.removedDeadRecords) 条失效下载记录"
+        }
         if r.audioSkippedBecausePlaying {
             text += en ? " (audio is playing; audio files skipped)" : "（音频播放中，已跳过音频文件）"
+        }
+        if r.videoJunkSkippedBusy {
+            text += en ? " (a video download is starting; video leftovers skipped)"
+                       : "（有视频正在准备下载，已跳过视频残留清理）"
+        }
+        if r.videoJunkSkippedUnsafe {
+            text += en ? " (download records look abnormal; video files left untouched this time)"
+                       : "（视频下载记录异常，为安全起见本次未删除视频文件，可稍后再清理一次）"
         }
         if r.failedCount > 0 {
             text += en ? " (\(r.failedCount) items failed)" : "（\(r.failedCount) 项清理失败）"
@@ -967,6 +1036,8 @@ private struct SourceListRoot: View, Equatable {
         switch target {
         case .allArticles:
             AllArticlesListView(viewModel: viewModel, resourceManager: resourceManager)
+        case .videoCache:
+            VideoCacheView()
         case .source(let sourceName):
             ArticleListView(sourceName: sourceName, viewModel: viewModel, resourceManager: resourceManager)
         case .articleDetail(let article, let sourceName, let contextStr, let autoPlay):

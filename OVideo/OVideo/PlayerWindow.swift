@@ -138,6 +138,8 @@ final class PlayerModel: ObservableObject {
     @Published var slowNetwork = false
     /// ⭐ 卡太久 → 给用户手动"重新加载"按钮
     @Published var offerManualRetry = false
+    /// ⭐ 用户手动关掉了加载/缓冲浮窗（恢复正常播放后自动复位）
+    @Published var busyOverlayDismissed = false
 
     @Published var currentTime: Double = 0
     @Published var duration: Double = 0
@@ -168,7 +170,10 @@ final class PlayerModel: ObservableObject {
     private var sleepToken: NSObjectProtocol?
     private var episodeKey = ""
     private var lastSavedAt: Double = -100
+    /// 每次 load 调用 +1（作废过期的异步解析）
     private var loadGeneration = 0
+    /// ⭐ 每次真正替换 AVPlayerItem +1（丢弃旧 item 迟到的回调）
+    private var itemGeneration = 0
 
     /// 用户意图（唯一真源）
     private var wantsPlayback = false
@@ -177,6 +182,7 @@ final class PlayerModel: ObservableObject {
 
     // 卡顿看门狗
     private var watchdog: Task<Void, Never>?
+    private var loadWatch: Task<Void, Never>?
     private var recoveryAttempts = 0
     private var lastRecoveryAt = Date.distantPast
     private var isRecovering = false
@@ -186,6 +192,7 @@ final class PlayerModel: ObservableObject {
     private let slowHintDelay: UInt64       = 5_650_000_000    // 累计 ~6s 提示网络慢
     private let autoRecoverDelay: UInt64    = 9_000_000_000    // 累计 ~15s 自动自愈
     private let manualRetryDelay: UInt64    = 10_000_000_000   // 累计 ~25s 给手动按钮
+    private let loadTimeout: UInt64         = 20_000_000_000   // 起播超过 20s 给手动按钮
 
     /// UI 用的"当前时间"（拖动时显示拖动位置）
     var displayTime: Double { isScrubbing ? scrubTime : currentTime }
@@ -196,61 +203,102 @@ final class PlayerModel: ObservableObject {
         observeTimeControlStatus()
     }
 
+    private static func isCancellation(_ e: Error) -> Bool {
+        if e is CancellationError { return true }
+        let ns = e as NSError
+        return ns.domain == NSURLErrorDomain && ns.code == NSURLErrorCancelled
+    }
+
     // MARK: - 载入
+    /// - Parameter inPlace: 原地重载（自愈用）：先拿到新地址再替换画面；拿不到就保留旧画面，不报错
     func load(payload p: PlayPayload,
               episode: EpisodeItem,
               startAt: Double? = nil,
               resetRecovery: Bool = true,
-              record: Bool = true) async {
+              record: Bool = true,
+              inPlace: Bool = false) async {
 
         loadGeneration += 1
         let gen = loadGeneration
 
-        payload = p; current = episode
-        teardownItemObservers()
-        stopWatchdog()
+        if !inPlace {
+            payload = p; current = episode
+            episodeKey = episode.url
+            teardownItemObservers()
+            stopWatchdog()
+            player.pause()
+            wantsPlayback = false          // 起播前意图归零，readyToPlay 后再置 true
+            loading = true; error = nil
+            busyOverlayDismissed = false
+            currentTime = 0; duration = 0; bufferedTime = 0
+            isScrubbing = false; lastSavedAt = -100
+            pendingStart = startAt
+            if resetRecovery { recoveryAttempts = 0 }
+            recomputePhase()
+            startLoadWatch(gen)
+        }
 
-        wantsPlayback = false          // 起播前意图归零，readyToPlay 后再置 true
-        loading = true; error = nil
-        currentTime = 0; duration = 0; bufferedTime = 0
-        isScrubbing = false; lastSavedAt = -100
-        episodeKey = episode.url
-        pendingStart = startAt
-        if resetRecovery { recoveryAttempts = 0 }
-        recomputePhase()
-
-        var target: URL?
-        if let local = HLSDownloadManager.shared.localURL(forEpisodeKey: episode.url) {
-            target = local; isLocal = true
+        // 1) 拿地址（离线 → 本机回环服务器；在线 → 解析）
+        let target: URL
+        let local: Bool
+        if let u = await HLSDownloadManager.shared.localPlaybackURL(forEpisodeKey: episode.url) {
+            guard gen == loadGeneration else { return }
+            target = u; local = true
         } else {
-            isLocal = false
             do {
                 let real = try await VideoAPI.resolveRealURL(episodeURL: episode.url)
                 guard gen == loadGeneration else { return }      // 已被更新的 load 取代
-                target = URL(string: real)
+                guard let u = URL(string: real) else {
+                    if !inPlace { fail(with: T("无法播放", "Unable to play")) }
+                    return
+                }
+                target = u; local = false
             } catch {
                 guard gen == loadGeneration else { return }
+                if inPlace { return }                            // ⭐ 自愈拿不到新地址：保留旧画面，交给看门狗
+                if Self.isCancellation(error) { return }         // 窗口关闭等主动取消
                 fail(with: error.localizedDescription)
                 return
             }
         }
-        guard let url = target else {
-            fail(with: T("无法播放", "Unable to play"))
-            return
+
+        // 2) 原地重载：直到此刻才真正丢掉旧画面
+        if inPlace {
+            payload = p; current = episode
+            episodeKey = episode.url
+            teardownItemObservers()
+            stopWatchdog()
+            wantsPlayback = false
+            loading = true; error = nil
+            isScrubbing = false
+            pendingStart = startAt
+            recomputePhase()
+            startLoadWatch(gen)
         }
 
-        let item = AVPlayerItem(asset: AVURLAsset(url: url))
-        if !isLocal { item.preferredForwardBufferDuration = 10 }
-        player.replaceCurrentItem(with: item)
-        player.automaticallyWaitsToMinimizeStalling = !isLocal
+        attachItem(url: target, local: local, payload: p, episode: episode, record: record)
+    }
 
+    private func attachItem(url: URL, local: Bool, payload p: PlayPayload,
+                            episode: EpisodeItem, record: Bool) {
+        isLocal = local
+        itemGeneration += 1
+        let ig = itemGeneration
         let key = episode.url
+
+        let item = AVPlayerItem(asset: AVURLAsset(url: url))
+        if !local { item.preferredForwardBufferDuration = 10 }
+        player.automaticallyWaitsToMinimizeStalling = !local
+        player.replaceCurrentItem(with: item)
 
         statusObs = item.observe(\.status, options: [.new, .initial]) { [weak self] observed, _ in
             guard let self else { return }
             let status = observed.status
             let errText = observed.error?.localizedDescription
-            Task { @MainActor in self.handleStatus(status, errorText: errText, episodeKey: key) }
+            Task { @MainActor in
+                guard ig == self.itemGeneration else { return }
+                self.handleStatus(status, errorText: errText, episodeKey: key)
+            }
         }
 
         // ⭐ 缓冲相关 KVO：在进入 Task 之前解除 weak 绑定，避免 Swift 6 报错
@@ -268,13 +316,17 @@ final class PlayerModel: ObservableObject {
             forInterval: CMTime(seconds: 0.2, preferredTimescale: 600), queue: .main) { [weak self] t in
                 guard let self else { return }
                 let sec = t.seconds
-                Task { @MainActor in self.tick(sec) }
+                Task { @MainActor in
+                    guard ig == self.itemGeneration else { return }
+                    self.tick(sec)
+                }
             }
 
         endObs = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime,
                                                        object: item, queue: .main) { [weak self] _ in
             guard let self else { return }
             Task { @MainActor in
+                guard ig == self.itemGeneration else { return }
                 PositionStore.clear(key)
                 self.wantsPlayback = false
                 self.recomputePhase()
@@ -295,6 +347,7 @@ final class PlayerModel: ObservableObject {
             guard let self else { return }
             let msg = (note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error)?.localizedDescription
             Task { @MainActor in
+                guard ig == self.itemGeneration else { return }
                 if self.recoveryAttempts < 2 {
                     await self.recoverNow(hard: true)
                 } else {
@@ -330,8 +383,27 @@ final class PlayerModel: ObservableObject {
         loading = false
         error = msg
         wantsPlayback = false
+        player.pause()                 // ⭐ 报错就停，避免浮窗下面还在出声
+        cancelLoadWatch()
         stopWatchdog()
         recomputePhase()
+    }
+
+    /// ⭐ 用户关闭错误浮窗
+    func dismissError() {
+        guard error != nil else { return }
+        error = nil
+        loading = false
+        if player.currentItem?.status == .readyToPlay {
+            resumePlayback()
+        } else {
+            recomputePhase()
+        }
+    }
+
+    /// ⭐ 用户关闭加载/缓冲浮窗（后台自愈照常进行）
+    func dismissBusyOverlay() {
+        busyOverlayDismissed = true
     }
 
     private func tick(_ sec: Double) {
@@ -446,6 +518,15 @@ final class PlayerModel: ObservableObject {
     }
 
     private func recomputePhase() {
+        // ⭐ 兜底：报错后画面其实又播起来了 → 自动收起错误浮窗
+        if error != nil, player.timeControlStatus == .playing,
+           player.currentItem?.status == .readyToPlay {
+            error = nil
+            loading = false
+            wantsPlayback = true
+        }
+        if !loading { cancelLoadWatch() }
+
         let newPhase: Phase
         if error != nil {
             newPhase = .failed
@@ -484,6 +565,14 @@ final class PlayerModel: ObservableObject {
             }
         }
 
+        // ⭐ 只要真正出画面了，所有加载/缓冲/重试提示一律收起
+        if playing {
+            if showBusySpinner { showBusySpinner = false }
+            if slowNetwork { slowNetwork = false }
+            if offerManualRetry { offerManualRetry = false }
+            if busyOverlayDismissed { busyOverlayDismissed = false }
+        }
+
         updateSleepAssertion()
     }
 
@@ -506,7 +595,9 @@ final class PlayerModel: ObservableObject {
 
             try? await Task.sleep(nanoseconds: self.autoRecoverDelay)
             guard !Task.isCancelled, self.isBuffering else { return }
-            await self.recoverNow(hard: self.recoveryAttempts >= 1)
+            // ⭐ 自愈放到独立任务里：否则 load() 里的 stopWatchdog() 会把正在执行自愈的自己取消掉，
+            //    导致网络请求被取消 → 误报错误浮窗，而旧画面在下面继续播放
+            self.scheduleRecovery(hard: self.recoveryAttempts >= 1)
 
             try? await Task.sleep(nanoseconds: self.manualRetryDelay)
             guard !Task.isCancelled, self.isBuffering else { return }
@@ -521,15 +612,42 @@ final class PlayerModel: ObservableObject {
         if offerManualRetry { offerManualRetry = false }
     }
 
+    /// 起播超时：一直卡在「正在加载」时给出手动按钮
+    private func startLoadWatch(_ gen: Int) {
+        loadWatch?.cancel()
+        let delay = loadTimeout
+        loadWatch = Task { @MainActor [weak self] in
+            guard let self else { return }
+            try? await Task.sleep(nanoseconds: delay)
+            guard !Task.isCancelled, gen == self.loadGeneration,
+                  self.loading, self.error == nil else { return }
+            self.slowNetwork = true
+            self.offerManualRetry = true
+        }
+    }
+
+    private func cancelLoadWatch() {
+        loadWatch?.cancel(); loadWatch = nil
+    }
+
+    private func scheduleRecovery(hard: Bool) {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.recoverNow(hard: hard)
+        }
+    }
+
     private func recoverNow(hard: Bool) async {
         guard !isRecovering, let p = payload, let ep = current else { return }
         isRecovering = true
+        defer { isRecovering = false }
         recoveryAttempts += 1
         lastRecoveryAt = Date()
         let at = currentTime
 
         if hard && !isLocal {
-            await load(payload: p, episode: ep, startAt: at, resetRecovery: false, record: false)
+            await load(payload: p, episode: ep, startAt: at > 1 ? at : nil,
+                       resetRecovery: false, record: false, inPlace: true)
         } else {
             player.pause()
             player.seek(to: CMTime(seconds: at, preferredTimescale: 600)) { [weak self] _ in
@@ -537,7 +655,6 @@ final class PlayerModel: ObservableObject {
                 Task { @MainActor in self.resumePlayback() }
             }
         }
-        isRecovering = false
     }
 
     /// UI 上的"重新加载"
@@ -545,7 +662,8 @@ final class PlayerModel: ObservableObject {
         guard let p = payload, let ep = current else { return }
         let at = currentTime
         offerManualRetry = false
-        Task { await load(payload: p, episode: ep, startAt: at, resetRecovery: true, record: false) }
+        Task { await load(payload: p, episode: ep, startAt: at > 1 ? at : nil,
+                          resetRecovery: true, record: false) }
     }
 
     // MARK: - 画中画
@@ -583,17 +701,20 @@ final class PlayerModel: ObservableObject {
     // MARK: - 清理
     func stop() {
         loadGeneration += 1      // 作废尚未完成的 load
+        itemGeneration += 1      // 作废旧 item 的迟到回调
         wantsPlayback = false
         player.pause()
         if let p = pip, p.isPictureInPictureActive { p.stopPictureInPicture() }
         teardownItemObservers()
         stopWatchdog()
+        cancelLoadWatch()
         releaseSleepAssertion()
         player.replaceCurrentItem(with: nil)
         pip = nil
         pipReady = false
         phase = .idle
         isPlaying = false; intendsToPlay = false; isBuffering = false
+        busyOverlayDismissed = false
     }
 
     private func teardownItemObservers() {
@@ -731,7 +852,8 @@ struct PlayerWindowView: View {
         controlsVisible || !model.isPlaying || model.loading || model.isBuffering
     }
     private var busyVisible: Bool {
-        model.error == nil && (model.loading || model.showBusySpinner)
+        model.error == nil && !model.busyOverlayDismissed
+            && (model.loading || model.showBusySpinner)
     }
 
     var body: some View {
@@ -752,7 +874,6 @@ struct PlayerWindowView: View {
             if busyVisible {
                 busyOverlay
                     .transition(.opacity)
-                    .animation(.easeInOut(duration: 0.2), value: busyVisible)
             }
 
             if let e = model.error { errorOverlay(e) }
@@ -767,6 +888,7 @@ struct PlayerWindowView: View {
 
             extraShortcuts
         }
+        .animation(.easeInOut(duration: 0.2), value: busyVisible)
         .frame(minWidth: 720, minHeight: 420)
         .background(WindowAccessor { w in if window !== w { window = w } })
         .navigationTitle(isFullScreen ? "" : "\(payload.seriesTitle) · \(model.current?.name ?? payload.episodeName)")
@@ -856,6 +978,8 @@ struct PlayerWindowView: View {
                         .buttonStyle(.borderedProminent)
                     Button(lang.t("反馈修复", "Report")) { showReport = true }
                         .buttonStyle(.bordered)
+                    Button(lang.t("关闭", "Close")) { model.dismissBusyOverlay() }
+                        .buttonStyle(.bordered)
                 }
                 .controlSize(.small)
             }
@@ -864,20 +988,37 @@ struct PlayerWindowView: View {
         .padding(.vertical, 20)
         .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 14))
         .overlay(RoundedRectangle(cornerRadius: 14).stroke(.white.opacity(0.08)))
+        .overlay(alignment: .topTrailing) {
+            if model.offerManualRetry {
+                closeButton { model.dismissBusyOverlay() }
+            }
+        }
         .allowsHitTesting(model.offerManualRetry)
         .accessibilityLabel(busyText)
     }
 
     private var busyText: String {
-        if model.loading { return lang.t("正在加载…", "Loading…") }
         if model.offerManualRetry {
             return lang.t("加载一直没完成，可以重新加载或换个线路",
                           "Still not loading. Try reloading or another source.")
         }
+        if model.loading { return lang.t("正在加载…", "Loading…") }
         if model.slowNetwork {
             return lang.t("网络似乎不太稳定，正在缓冲…", "Network seems unstable, buffering…")
         }
         return lang.t("缓冲中…", "Buffering…")
+    }
+
+    private func closeButton(_ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: "xmark.circle.fill")
+                .font(.system(size: 16))
+                .foregroundStyle(.white.opacity(0.75))
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .padding(8)
+        .help(lang.t("关闭 (Esc)", "Close (Esc)"))
     }
 
     // MARK: 错误层
@@ -894,10 +1035,12 @@ struct PlayerWindowView: View {
                     }
                 }
                 Button(lang.t("反馈修复", "Report")) { showReport = true }
+                Button(lang.t("关闭", "Close")) { model.dismissError() }
             }
         }
         .padding(24)
         .background(.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 16))
+        .overlay(alignment: .topTrailing) { closeButton { model.dismissError() } }
     }
 
     // MARK: 控制条
@@ -1081,13 +1224,18 @@ struct PlayerWindowView: View {
             Button("") { model.toggleMute() }.keyboardShortcut("m", modifiers: [])
             Button("") { model.retryNow() }.keyboardShortcut("r", modifiers: .command)
 
-            if isFullScreen {
-                Button("") { toggleFullScreen() }.keyboardShortcut(.escape, modifiers: [])
-            }
+            // ⭐ Esc：优先关闭浮窗，其次退出全屏
+            Button("") { handleEscape() }.keyboardShortcut(.escape, modifiers: [])
         }
         .frame(width: 0, height: 0)
         .opacity(0)
         .disabled(modalUp)
+    }
+
+    private func handleEscape() {
+        if model.error != nil { model.dismissError(); return }
+        if busyVisible, model.offerManualRetry { model.dismissBusyOverlay(); return }
+        if isFullScreen { toggleFullScreen() }
     }
 
     // MARK: 控制条自动隐藏
@@ -1110,11 +1258,12 @@ struct PlayerWindowView: View {
 
     // MARK: 选集
     private var episodePopover: some View {
-        ScrollView {
+        let cachedKeys = HLSDownloadManager.shared.completedKeys      // ⭐ 只算一次
+        return ScrollView {
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 74), spacing: 8)], spacing: 8) {
                 ForEach(payload.episodes) { ep in
                     let isCur = ep.url == model.current?.url
-                    let cached = HLSDownloadManager.shared.completedKeys.contains(ep.url)
+                    let cached = cachedKeys.contains(ep.url)
                     Button {
                         showEpisodes = false; select(ep)
                     } label: {
@@ -1176,6 +1325,7 @@ struct PlayerWindowView: View {
 // MARK: - 观看记录
 struct HistoryView: View {
     @ObservedObject var store = PlayRecordStore.shared
+    @ObservedObject var app = AppState.shared
     @EnvironmentObject var lang: LanguageManager
     @EnvironmentObject var auth: AuthManager
     @ObservedObject var quota = QuotaManager.shared
@@ -1210,18 +1360,26 @@ struct HistoryView: View {
     @ViewBuilder
     private func row(for r: PlayRecord) -> some View {
         HStack(spacing: 12) {
-            CachedImage(url: VideoAPI.coverURL(r.coverImage))
-                .frame(width: 42, height: 60)
-                .clipShape(RoundedRectangle(cornerRadius: 5))
+            // ⭐ 图片 + 文字：点击 → 详情页（Button 会优先消费点击）
+            Button { openDetail(r) } label: {
+                HStack(spacing: 12) {
+                    CachedImage(url: VideoAPI.coverURL(r.coverImage))
+                        .frame(width: 42, height: 60)
+                        .clipShape(RoundedRectangle(cornerRadius: 5))
 
-            VStack(alignment: .leading, spacing: 3) {
-                Text(r.videoTitle).font(.callout.weight(.semibold))
-                Text(r.episodeName).font(.caption).foregroundStyle(Color.accentColor)
-                Text(gwDateFormatter.string(from: r.playTime))
-                    .font(.caption2).foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(r.videoTitle).font(.callout.weight(.semibold))
+                        Text(r.episodeName).font(.caption).foregroundStyle(Color.accentColor)
+                        Text(gwDateFormatter.string(from: r.playTime))
+                            .font(.caption2).foregroundStyle(.secondary)
+                    }
+                    .multilineTextAlignment(.leading)
+                }
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
 
-            Spacer()
+            Spacer()   // ⭐ 这块空白区域点击 → 播放（由外层 onTapGesture 处理）
 
             Button { play(r) } label: {
                 Image(systemName: "play.circle.fill").font(.title2)
@@ -1235,6 +1393,28 @@ struct HistoryView: View {
             .foregroundStyle(.red)
         }
         .padding(.vertical, 3)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+        .onTapGesture { play(r) }                     // ⭐ 空白处 → 直接播放
+    }
+
+    private func openDetail(_ r: PlayRecord) {
+        Task {
+            // 没有系列地址（老数据等）时，退化为按片名搜索
+            guard let src = r.sourceURL, !src.isEmpty else {
+                app.path.append(Route.search(r.videoTitle))
+                return
+            }
+
+            let item: VideoItem
+            if let detail = await VideoAPI.fetchDetail(url: src) {
+                item = detail
+            } else {
+                // 详情接口失败时用轻量数据兜底，详情页会自己加载选集
+                item = VideoItem(seriesName: r.videoTitle, sourceURL: src, cover: r.coverImage)
+            }
+            app.path.append(Route.detail(item))
+        }
     }
 
     private func play(_ r: PlayRecord) {

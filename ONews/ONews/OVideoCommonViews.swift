@@ -37,6 +37,7 @@ final class OImageCache {
         else { cost = Int(image.size.width * image.scale * image.size.height * image.scale * 4) }
         cache.setObject(image, forKey: url as NSURL, cost: cost)
     }
+    func removeAll() { cache.removeAllObjects() }
 }
 
 // MARK: - ⭐ 图片加载管线：后台下载 + ImageIO 降采样（解码不上主线程）+ 同 URL 请求合并
@@ -47,9 +48,7 @@ final class OImageLoader {
 
     private let session: URLSession = {
         let c = URLSessionConfiguration.default
-        c.urlCache = URLCache(memoryCapacity: 16 * 1024 * 1024,
-                              diskCapacity: 200 * 1024 * 1024,
-                              diskPath: "ovideo_covers")
+        c.urlCache = OCoverDiskCache.urlCache      // ⭐ 自己持有，才能被安全清理 / 限额兜底
         c.requestCachePolicy = .returnCacheDataElseLoad
         c.httpMaximumConnectionsPerHost = 6
         c.timeoutIntervalForRequest = 20

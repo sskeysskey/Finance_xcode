@@ -76,12 +76,12 @@ class AppDelegate: NSObject, UIApplicationDelegate {
             print("📺 [预加载] 视频首页第一页已预热。")
         }
 
-        // ★ 启动清扫：上次播放途中被杀进程 / 崩溃遗留在 tmp 的音频分段
-        //   （刚启动时不可能有播放器，所以可以安全全删）
+        // ★ 启动清扫：音频残留 + 过期下载临时文件 + 旧版封面缓存目录 + 封面缓存超限兜底
+        //   （都是"此刻一定没人在用"的东西；僵尸视频文件只在用户手动清理时处理）
         Task.detached(priority: .utility) {
-            let r = NewsCacheCleaner.clearAudioChunks()
+            let r = NewsCacheCleaner.launchSweep()
             if r.freedTotal > 0 {
-                print("🧹 [启动清扫] 清理音频残留 \(NewsCacheCleaner.format(r.freedTotal))")
+                print("🧹 [启动清扫] 释放 \(NewsCacheCleaner.format(r.freedTotal))")
             }
         }
 

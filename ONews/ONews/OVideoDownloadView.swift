@@ -3225,3 +3225,57 @@ struct CachedSeriesDetailView: View {
         )
     }
 }
+
+// MARK: - ⭐ 磁盘清理支持（主线程取快照，磁盘扫描交给后台）
+extension HLSDownloadManager {
+
+    /// 在【主线程】调用。把"哪些 .movpkg 被记录引用"固化成值类型快照
+    @MainActor
+    func assetSnapshot() -> VideoAssetSnapshot {
+        var snap = VideoAssetSnapshot()
+        let fm = FileManager.default
+
+        func register(_ u: URL) {
+            snap.referencedPaths.insert(canonicalPath(u))
+            snap.referencedNames.insert(u.lastPathComponent)
+        }
+
+        // 已完成
+        snap.completedRecordCount = localBookmarks.count
+        for key in localBookmarks.keys {
+            if let u = getLocalURL(for: key), fm.fileExists(atPath: u.path) {
+                snap.completedURLs.append(u)
+                register(u)
+            } else {
+                snap.deadRecordKeys.append(key)          // 标记已下载，文件却没了
+            }
+        }
+
+        // 局部包（保守：只要还存在就一律视为被引用）
+        for key in pendingBookmarks.keys {
+            guard let u = getPendingLocalURL(for: key), fm.fileExists(atPath: u.path) else { continue }
+            register(u)
+            if downloadProgress[key] != nil, localBookmarks[key] == nil {
+                snap.partialURLs.append(u)
+            }
+        }
+
+        // 有任务正在跑、但局部包书签还没登记（willDownloadTo 还没回调）→ 磁盘上可能已有"未登记的新包"
+        for url in downloadProgress.keys
+        where localBookmarks[url] == nil && pendingBookmarks[url] == nil && isPaused[url] != true {
+            if activeTasks[url] != nil || runningUrls.contains(url) {
+                snap.hasUnregisteredActiveDownload = true
+                break
+            }
+        }
+        return snap
+    }
+
+    /// 删除前二次确认：确实是"已下载标记 + 文件已丢失"
+    @MainActor
+    func isDeadCompletedRecord(_ key: String) -> Bool {
+        guard localBookmarks[key] != nil, downloadProgress[key] == nil else { return false }
+        guard let u = getLocalURL(for: key) else { return true }
+        return !FileManager.default.fileExists(atPath: u.path)
+    }
+}

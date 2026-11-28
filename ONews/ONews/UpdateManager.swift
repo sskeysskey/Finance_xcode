@@ -370,28 +370,45 @@ class ResourceManager: ObservableObject {
         }
     }
 
-    // MARK: - 清理新闻缓存（配图 + 音频分段）
-    /// 顺序很重要：先停下载队列 → 再删磁盘 → 最后清内存缓存
+    // MARK: - 清理缓存（配图 + 音频 + 视频封面 + 网络缓存 + 视频僵尸文件）
+    /// 顺序很重要：先主线程取视频快照 → 停图片下载队列 → 后台删磁盘 → 主线程清失效记录 → 清内存缓存
     func clearNewsCache() async -> NewsCacheCleanResult {
+        // 0) 视频下载状态快照（必须在主线程取）
+        let videoSnap = HLSDownloadManager.shared.assetSnapshot()
+
         // 1) 停掉图片下载队列，避免"边下边删"
         let worker = imageWorkerTask
         worker?.cancel()
         pendingImageQueue.removeAll()
         queuedImageKeys.removeAll()
-        await worker?.value          // 等 worker 退出（urlSession.download 会响应取消，很快）
+        await worker?.value
 
         // 2) 磁盘清理放后台线程
         var result = await Task.detached(priority: .utility) {
-            NewsCacheCleaner.clearImages()
+            NewsCacheCleaner.clearAll(video: videoSnap)
         }.value
-        let audio = await Task.detached(priority: .utility) {
-            NewsCacheCleaner.clearAudioChunks()
-        }.value
-        result.merge(audio)
 
-        // 3) 内存里已解码的图片 / 正文排版缓存一并释放
+        // 3) 文件已丢失的"已下载"空记录：走官方 deleteDownload（逐条二次确认）
+        var removed = 0
+        for key in result.deadRecordKeys where HLSDownloadManager.shared.isDeadCompletedRecord(key) {
+            HLSDownloadManager.shared.deleteDownload(urlString: key)
+            removed += 1
+        }
+        result.removedDeadRecords = removed
+        result.deadRecordKeys = []
+
+        // 4) 内存缓存一并释放
         ImageLoader.clearCache()
+        OImageCache.shared.removeAll()
         return result
+    }
+
+    /// 个人中心展示用：主线程取快照，后台统计
+    func measureNewsCache() async -> NewsCacheUsage {
+        let snap = HLSDownloadManager.shared.assetSnapshot()
+        return await Task.detached(priority: .utility) {
+            NewsCacheCleaner.measure(video: snap)
+        }.value
     }
 
     @discardableResult
@@ -528,6 +545,7 @@ class ResourceManager: ObservableObject {
 
             do {
                 let (tempURL, response) = try await urlSession.download(from: url)
+                defer { try? fileManager.removeItem(at: tempURL) }   // ⭐ move 成功后文件已不在，这行是空操作；失败路径则能兜底删掉
                 guard let httpResponse = response as? HTTPURLResponse,
                       httpResponse.statusCode == 200 else {
                     throw URLError(.badServerResponse)
@@ -575,6 +593,7 @@ class ResourceManager: ObservableObject {
             guard let url = components.url else { continue }
             do {
                 let (tempURL, response) = try await urlSession.download(from: url)
+                defer { try? fileManager.removeItem(at: tempURL) }   // ⭐ move 成功后文件已不在，这行是空操作；失败路径则能兜底删掉
                 guard let httpResponse = response as? HTTPURLResponse,
                       httpResponse.statusCode == 200 else { throw URLError(.badServerResponse) }
                 let destinationURL = localDirectoryURL.appendingPathComponent(imageName)
@@ -645,6 +664,7 @@ class ResourceManager: ObservableObject {
             guard let url = components.url else { continue }
             do {
                 let (tempURL, response) = try await urlSession.download(from: url)
+                defer { try? fileManager.removeItem(at: tempURL) }   // ⭐ move 成功后文件已不在，这行是空操作；失败路径则能兜底删掉
                 guard let httpResponse = response as? HTTPURLResponse,
                       httpResponse.statusCode == 200 else { continue }
                 if fileManager.fileExists(atPath: task.localPath.path) {
@@ -964,6 +984,7 @@ class ResourceManager: ObservableObject {
         guard let url = components.url else { throw URLError(.badURL) }
 
         let (tempURL, response) = try await urlSession.download(from: url)
+        defer { try? fileManager.removeItem(at: tempURL) }   // ⭐ move 成功后文件已不在，这行是空操作；失败路径则能兜底删掉
         guard let httpResponse = response as? HTTPURLResponse,
               httpResponse.statusCode == 200 else { throw URLError(.badServerResponse) }
 
