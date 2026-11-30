@@ -364,6 +364,44 @@ final class OVideoPlayerEngine: ObservableObject, @unchecked Sendable {
         Self.peakBitRates[min(peakBitRateStep, Self.peakBitRates.count - 1)]
     }
 
+    // MARK: ⭐ 离线辅助
+    static func isNetworkError(_ e: Error) -> Bool {
+        var cur: NSError? = e as NSError
+        for _ in 0..<4 {
+            guard let n = cur else { break }
+            if n.domain == NSURLErrorDomain { return true }
+            cur = n.userInfo[NSUnderlyingErrorKey] as? NSError
+        }
+        return false
+    }
+
+    var offlineNeedsNetworkText: String {
+        isEnglish
+            ? "This download needs a one-time online preparation before it can play offline. Connect to the internet and tap Retry."
+            : "该视频需联网完成一次离线准备（加密片源），请连接网络后点「重试」，之后即可断网播放"
+    }
+
+    /// 本地包：只选择「已下载」的音轨 / 字幕，避免断网时去网络拉未下载的 rendition
+    private func applyOfflineMediaSelection(asset: AVURLAsset, item: AVPlayerItem) {
+        guard let cache = asset.assetCache else { return }
+        Task { [weak self, weak item] in
+            for c in [AVMediaCharacteristic.audible, .legible] {
+                guard let group = try? await asset.loadMediaSelectionGroup(for: c) else { continue }
+                let offline = cache.mediaSelectionOptions(in: group)
+                onMainThread {
+                    guard let self = self, let item = item, self.player.currentItem === item else { return }
+                    let cur = item.currentMediaSelection.selectedMediaOption(in: group)
+                    if let cur = cur, offline.contains(cur) { return }
+                    if let first = offline.first {
+                        item.select(first, in: group)
+                    } else if cur != nil, group.allowsEmptySelection {
+                        item.select(nil, in: group)
+                    }
+                }
+            }
+        }
+    }
+
     // MARK: 准备播放
     func prepare(url: URL,
                  positionKey: String,
@@ -411,7 +449,9 @@ final class OVideoPlayerEngine: ObservableObject, @unchecked Sendable {
         showBusySpinner = true
         if resetRecovery { recoveryAttempts = 0; peakBitRateStep = 0 }
 
-        let item = AVPlayerItem(asset: AVURLAsset(url: url))
+        let asset = AVURLAsset(url: url)
+        if isLocal { OfflineHLSKeyLoader.attach(to: asset) }   // ⭐ 本地包：内嵌密钥由本地返回
+        let item = AVPlayerItem(asset: asset)
         if !isLocal {
             item.preferredForwardBufferDuration = networkForwardBuffer
             item.preferredPeakBitRate = currentPeakBitRate()
@@ -427,6 +467,7 @@ final class OVideoPlayerEngine: ObservableObject, @unchecked Sendable {
 
         player.replaceCurrentItem(with: item)
         attachItemObservers(item)
+        if isLocal { applyOfflineMediaSelection(asset: asset, item: item) }
         recomputePhase()
     }
 
@@ -498,8 +539,10 @@ final class OVideoPlayerEngine: ObservableObject, @unchecked Sendable {
     private func attachItemObservers(_ item: AVPlayerItem) {
         statusObs = item.observe(\.status, options: [.new, .initial]) { [weak self] observed, _ in
             let s = observed.status
-            let msg = observed.error?.localizedDescription
-            onMainThread { self?.handleStatus(s, message: msg) }
+            let err = observed.error
+            let msg = err?.localizedDescription
+            let net = err.map { OVideoPlayerEngine.isNetworkError($0) } ?? false
+            onMainThread { self?.handleStatus(s, message: msg, networkError: net) }
         }
         bufferEmptyObs = item.observe(\.isPlaybackBufferEmpty, options: [.new]) { [weak self] _, _ in
             onMainThread { self?.recomputePhase() }
@@ -509,12 +552,20 @@ final class OVideoPlayerEngine: ObservableObject, @unchecked Sendable {
         }
 
         let nc = NotificationCenter.default
-        let key = positionKey
+        _ = positionKey
 
-        itemNotes.append(nc.addObserver(forName: .AVPlayerItemDidPlayToEndTime,
-                                        object: item, queue: .main) { [weak self] _ in
-            PlaybackPositionStore.clear(forKey: key)
-            self?.recomputePhase()
+        itemNotes.append(nc.addObserver(forName: .AVPlayerItemFailedToPlayToEndTime,
+                                        object: item, queue: .main) { [weak self] note in
+            guard let self = self else { return }
+            let err = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
+            let msg = err?.localizedDescription
+            let net = err.map { OVideoPlayerEngine.isNetworkError($0) } ?? false
+            if self.recoveryAttempts < (self.isLocal ? 1 : 2) {
+                self.recoverNow(hard: true)
+            } else {
+                self.fail(with: (self.isLocal && net) ? self.offlineNeedsNetworkText
+                                                      : (msg ?? (self.isEnglish ? "Playback interrupted" : "播放中断")))
+            }
         })
 
         itemNotes.append(nc.addObserver(forName: .AVPlayerItemPlaybackStalled,
@@ -544,7 +595,7 @@ final class OVideoPlayerEngine: ObservableObject, @unchecked Sendable {
         itemNotes.removeAll()
     }
 
-    private func handleStatus(_ status: AVPlayerItem.Status, message: String?) {
+    private func handleStatus(_ status: AVPlayerItem.Status, message: String?, networkError: Bool = false) {
         guard !isTornDown else { return }
         switch status {
         case .readyToPlay:
@@ -567,10 +618,13 @@ final class OVideoPlayerEngine: ObservableObject, @unchecked Sendable {
             recomputePhase()
 
         case .failed:
-            if !isLocal, recoveryAttempts < 2 {
+            // ⭐ 本地文件也重试 1 次（Apple 论坛：离线首次偶发 -1009，重建 asset 即可）
+            let canRetry = isLocal ? (recoveryAttempts < 1) : (recoveryAttempts < 2)
+            if canRetry {
                 recoverNow(hard: true)
             } else {
-                fail(with: message ?? (isEnglish ? "Playback failed" : "视频播放失败"))
+                fail(with: (isLocal && networkError) ? offlineNeedsNetworkText
+                                                     : (message ?? (isEnglish ? "Playback failed" : "视频播放失败")))
             }
 
         default:
@@ -1360,6 +1414,8 @@ struct VideoPlayerPageView: View {
     var playSource: String? = nil
     /// ⭐ 不为 nil：这一集尚未扣点，等视频真正开始播放后再扣
     var chargeOnPlayKey: String? = nil
+    /// ⭐ 详情页已排好序的全部线路（为空时本页自己拉取）
+    var channels: [OVideoChannel] = []
 
     private let downloadManager = HLSDownloadManager.shared
     private let network = NetworkMonitor.shared
@@ -1410,9 +1466,17 @@ struct VideoPlayerPageView: View {
     @State private var showChargeFailedAlert = false
     @State private var showChargeQuotaAlert = false
 
+    // ⭐ 线路
+    @State private var allChannels: [OVideoChannel] = []
+    @State private var isLoadingLines = false
+    @State private var overrideChannelName: String? = nil
+    @State private var overrideLineEpisodes: [VideoEpisodeItem]? = nil
+    @State private var pendingLineIndex: Int? = nil
+
     private var activeEpisodes: [VideoEpisodeItem] {
-        episodes.isEmpty ? loadedEpisodes : episodes
+        overrideLineEpisodes ?? (episodes.isEmpty ? loadedEpisodes : episodes)
     }
+    private var activeChannelName: String? { overrideChannelName ?? channelName }
     private var seriesBaseTitle: String {
         videoTitle.components(separatedBy: " · ").first ?? videoTitle
     }
@@ -1426,6 +1490,12 @@ struct VideoPlayerPageView: View {
         authManager.isSubscribed
             || FreeQuotaManager.shared.isUnlocked(activeEpisodeURL)
             || pendingChargeKey == activeEpisodeURL
+    }
+    /// 当前播放集所在的线路（优先按 URL 精确定位，其次按线路名）
+    private var currentLineIndex: Int {
+        if let i = allChannels.firstIndex(where: { $0.episodes.values.contains(activeEpisodeURL) }) { return i }
+        if let n = activeChannelName, let i = allChannels.firstIndex(where: { $0.name == n }) { return i }
+        return 0
     }
 
     private func cachedOriginalURLs() -> Set<String> { downloadManager.statusIndex.cachedKeys }
@@ -1448,7 +1518,7 @@ struct VideoPlayerPageView: View {
                         ReportSheet(videoTitle: displayTitle,
                                     sourceURL: sourceURL ?? activeEpisodeURL,
                                     episodeURL: activeEpisodeURL,
-                                    channelName: channelName,
+                                    channelName: activeChannelName,
                                     episodeName: activeEpisodeName,
                                     realURL: realURL ?? activeEpisodeURL)
                     }
@@ -1456,7 +1526,7 @@ struct VideoPlayerPageView: View {
                         PlaybackRepairSheet(videoTitle: displayTitle,
                                             sourceURL: sourceURL ?? activeEpisodeURL,
                                             episodeURL: activeEpisodeURL,
-                                            channelName: channelName,
+                                            channelName: activeChannelName,
                                             episodeName: activeEpisodeName,
                                             realURL: realURL ?? activeEpisodeURL,
                                             onRetry: {
@@ -1481,7 +1551,6 @@ struct VideoPlayerPageView: View {
                     }
                     .padding(.top, 16)
                 }
-                // ⭐ 扣点结果弹窗
                 .alert(isGlobalEnglishMode ? "Couldn't use your pass" : "扣点失败",
                        isPresented: $showChargeFailedAlert) {
                     Button(isGlobalEnglishMode ? "Leave" : "退出", role: .cancel) { dismiss() }
@@ -1514,7 +1583,6 @@ struct VideoPlayerPageView: View {
                 requestRepairSheet()
             }
         }
-        // ⭐ 真正开始播放：扣点 + 追剧追平
         .onChange(of: engine.playbackConfirmedKey) { _, key in
             guard let key = key else { return }
             recordSeriesWatch()
@@ -1534,13 +1602,7 @@ struct VideoPlayerPageView: View {
             }
             await quotaManager.refresh(userId: FreeQuotaManager.currentUserId(auth: authManager))
             if hasAccess && realURL == nil { await resolve() }
-
-            if episodes.isEmpty, loadedEpisodes.isEmpty,
-               let src = sourceURL, !src.isEmpty {
-                let channels = (try? await OVideoAPI.fetchPlaylist(url: src)) ?? []
-                let chosen = channels.first { $0.name == channelName } ?? channels.first
-                if let ch = chosen { loadedEpisodes = ch.episodeItems(ascending: isEpisodeAscending) }
-            }
+            await loadLinesIfNeeded()
         }
         .sheet(isPresented: $showSubscriptionSheet) { SubscriptionView() }
         .onChange(of: authManager.isSubscribed) { _, newValue in
@@ -1567,7 +1629,7 @@ struct VideoPlayerPageView: View {
         .alert(isGlobalEnglishMode ? "Cellular Network Warning" : "蜂窝网络提示",
                isPresented: $showEpisodeCellularAlert) {
             Button(isGlobalEnglishMode ? "Cancel" : "取消", role: .cancel) {
-                pendingOnlineEpisode = nil; pendingOnlineResolvedURL = nil
+                pendingOnlineEpisode = nil; pendingOnlineResolvedURL = nil; pendingLineIndex = nil
             }
             Button(isGlobalEnglishMode ? "Play Anyway" : "允许并播放") {
                 hasWarnedCellularOnlinePlay = true
@@ -1585,6 +1647,7 @@ struct VideoPlayerPageView: View {
                isPresented: $showEpisodeConsumeConfirm) {
             Button(isGlobalEnglishMode ? "Cancel" : "取消", role: .cancel) {
                 pendingEpisodeForSwitch = nil
+                pendingLineIndex = nil
             }
             Button(isGlobalEnglishMode ? "Confirm" : "确认使用") {
                 Task { await consumeAndSwitchEpisode() }
@@ -1695,7 +1758,7 @@ struct VideoPlayerPageView: View {
                 .foregroundColor(.primary)
                 .lineLimit(3)
             Spacer()
-            if activeEpisodes.count > 1 { episodeSelectorButton }
+            if activeEpisodes.count > 1 || allChannels.count > 1 { episodeSelectorButton }
         }
         .padding(.horizontal, 16)
     }
@@ -1704,7 +1767,9 @@ struct VideoPlayerPageView: View {
         Button { showEpisodePicker = true } label: {
             HStack(spacing: 4) {
                 Image(systemName: "square.grid.2x2.fill")
-                Text(isGlobalEnglishMode ? "Episodes" : "选集")
+                Text(allChannels.count > 1
+                     ? (isGlobalEnglishMode ? "Episodes / Lines" : "选集 / 线路")
+                     : (isGlobalEnglishMode ? "Episodes" : "选集"))
             }
             .font(.system(size: 12, weight: .semibold))
             .foregroundColor(.accentColor)
@@ -1716,15 +1781,50 @@ struct VideoPlayerPageView: View {
             EpisodePickerView(episodes: activeEpisodes,
                               currentURL: activeEpisodeURL,
                               cachedOriginalURLs: cachedOriginalURLs(),
-                              onSelect: { ep in handleEpisodeSelection(ep) },
+                              onSelect: { ep in handleEpisodeSelection(ep, lineIndex: nil) },
                               seriesTitle: seriesBaseTitle,
                               batchContext: EpisodeBatchContext.make(seriesTitle: seriesBaseTitle,
                                                                      sourceURL: sourceURL,
                                                                      cover: coverImage,
-                                                                     channelName: channelName,
-                                                                     episodes: activeEpisodes))
+                                                                     channelName: activeChannelName,
+                                                                     episodes: activeEpisodes),
+                              lines: allChannels,
+                              initialLineIndex: currentLineIndex,
+                              isLoadingLines: isLoadingLines,
+                              sourceURL: sourceURL,
+                              cover: coverImage,
+                              onSelectInLine: { ep, idx in handleEpisodeSelection(ep, lineIndex: idx) })
                 .presentationDetents([.medium, .large])
         }
+    }
+
+    // MARK: ⭐ 线路加载
+    @MainActor
+    private func loadLinesIfNeeded() async {
+        guard allChannels.isEmpty else { return }
+        if !channels.isEmpty {
+            allChannels = channels
+        } else if let src = sourceURL, !src.isEmpty {
+            isLoadingLines = true
+            let fetched = (try? await OVideoAPI.fetchPlaylist(url: src)) ?? []
+            let name = seriesBaseTitle
+            let ranked = await Task.detached(priority: .userInitiated) {
+                rankVideoChannels(fetched, itemName: name)
+            }.value
+            isLoadingLines = false
+            allChannels = ranked
+        }
+        if episodes.isEmpty, loadedEpisodes.isEmpty, !allChannels.isEmpty {
+            loadedEpisodes = allChannels[currentLineIndex].episodeItems(ascending: isEpisodeAscending)
+        }
+    }
+
+    private func applyPendingLine() {
+        guard let i = pendingLineIndex else { return }
+        pendingLineIndex = nil
+        guard allChannels.indices.contains(i) else { return }
+        overrideChannelName = allChannels[i].name
+        overrideLineEpisodes = allChannels[i].episodeItems(ascending: isEpisodeAscending)
     }
 
     private func requestRepairSheet() {
@@ -1733,7 +1833,6 @@ struct VideoPlayerPageView: View {
         showRepairSheet = true
     }
 
-    /// ⭐ 解析接口单次超时 15s × 2 + 1.5s 间隔，原 25s 会在第二次请求还没结束时就误弹
     private func scheduleResolveTimeout() {
         resolveTimeoutWork?.cancel()
         let work = DispatchWorkItem {
@@ -1745,7 +1844,9 @@ struct VideoPlayerPageView: View {
 
     private func retryCurrent() {
         resolveError = nil
-        if realURL != nil {
+        if let real = realURL, downloadManager.getLocalURL(for: real) != nil {
+            startPlayback(real: real)          // ⭐ 本地：重新做离线准备再播
+        } else if realURL != nil {
             engine.retryNow()
         } else {
             Task { await resolve() }
@@ -1776,24 +1877,35 @@ struct VideoPlayerPageView: View {
         }
     }
 
-    private func handleEpisodeSelection(_ ep: VideoEpisodeItem) {
+    private func handleEpisodeSelection(_ ep: VideoEpisodeItem, lineIndex: Int?) {
         guard ep.url != activeEpisodeURL else { showEpisodePicker = false; return }
+        pendingLineIndex = lineIndex
+
+        // ⭐ 该线路的这一集已下载且已结清点数 → 直接本地播放（不扣点、不需要网络）
+        if let entry = downloadManager.localEntry(originalURL: ep.url),
+           !downloadManager.needsCharge(entry.key) {
+            showEpisodePicker = false
+            resolveError = nil
+            engine.beginSwitching()
+            switchToEpisode(ep, resolvedURL: entry.key)
+            return
+        }
+
         switch decideVideoAccess(episodeKey: ep.url, auth: authManager, quota: quotaManager) {
         case .allowed:
             proceedToSwitch(episode: ep)
         case .needLogin:
-            showEpisodePicker = false; showLoginAlert = true
+            showEpisodePicker = false; pendingLineIndex = nil; showLoginAlert = true
         case .needConsume(let r):
             pendingEpisodeForSwitch = ep
             episodeConsumeRemaining = r
             showEpisodeConsumeConfirm = true
             showEpisodePicker = false
         case .exhausted:
-            showEpisodePicker = false; showSubscriptionSheet = true
+            showEpisodePicker = false; pendingLineIndex = nil; showSubscriptionSheet = true
         }
     }
 
-    /// ⭐ 不再立即扣点：标记"播放成功后扣"
     private func consumeAndSwitchEpisode() async {
         guard let ep = pendingEpisodeForSwitch else { return }
         pendingChargeKey = ep.url
@@ -1826,6 +1938,7 @@ struct VideoPlayerPageView: View {
     }
 
     private func switchToEpisode(_ ep: VideoEpisodeItem, resolvedURL: String?) {
+        applyPendingLine()
         overrideEpisodeURL = ep.url
         overrideEpisodeName = ep.name
         resolveError = nil
@@ -1869,7 +1982,17 @@ struct VideoPlayerPageView: View {
         engine.setNowPlaying(title: seriesBaseTitle, subtitle: activeEpisodeName, artwork: coverImage)
         let key = activeEpisodeURL
         if let local = downloadManager.getLocalURL(for: real) {
-            engine.prepare(url: local, positionKey: key, isLocal: true, resolver: nil)
+            // ⭐ 本地包：先确保离线可播（加密片源内嵌密钥），再播放
+            if downloadManager.cacheMetadata[real]?.offlineReady == true {
+                engine.prepare(url: local, positionKey: key, isLocal: true, resolver: nil)
+            } else {
+                engine.beginSwitching()
+                Task {
+                    _ = await downloadManager.ensureOfflineReady(for: real)
+                    guard activeEpisodeURL == key else { return }
+                    engine.prepare(url: local, positionKey: key, isLocal: true, resolver: nil)
+                }
+            }
             return
         }
         guard let u = URL(string: real) else {
@@ -1882,7 +2005,7 @@ struct VideoPlayerPageView: View {
     }
 
     private func evaluateCellularGate(real: String) {
-        let isCached = downloadManager.localBookmarks[real] != nil
+        let isCached = downloadManager.getLocalURL(for: real) != nil
         if !isCached && !network.isWiFi && !hasWarnedCellularOnlinePlay {
             cellularPlayBlocked = true
             showFirstPlayCellularAlert = true
@@ -1907,17 +2030,16 @@ struct VideoPlayerPageView: View {
                                                 episodeName: activeEpisodeName ?? (isGlobalEnglishMode ? "Play" : "播放"),
                                                 videoURL: activeEpisodeURL,
                                                 coverImage: coverImage,
-                                                channelName: channelName,
+                                                channelName: activeChannelName,
                                                 sourceURL: sourceURL)
     }
 
-    /// ⭐ 追剧"追平"只在真正播放后记录（原来解析成功就记，播放失败也会被追平）
     private func recordSeriesWatch() {
         SeriesTrackManager.shared.recordWatch(sourceURL: sourceURL,
                                               title: seriesBaseTitle,
                                               cover: coverImage,
                                               episodeName: activeEpisodeName,
-                                              channelName: channelName)
+                                              channelName: activeChannelName)
     }
 }
 
@@ -1967,10 +2089,16 @@ struct CachedVideoPlayerView: View {
     @State private var showCellularAlert = false
     @State private var pendingOnlineEpisode: VideoEpisodeItem? = nil
 
-    // ⭐ 播放后扣点（在线切集）
     @State private var pendingChargeKey: String? = nil
     @State private var isCharging = false
     @State private var showChargeFailedAlert = false
+
+    // ⭐ 线路
+    @State private var allChannels: [OVideoChannel] = []
+    @State private var isLoadingLines = false
+    @State private var currentLine = 0
+    @State private var activeChannelName: String? = nil
+    @State private var pendingLineIndex: Int? = nil
 
     private var pickerEpisodes: [VideoEpisodeItem] { allEpisodes.isEmpty ? episodes : allEpisodes }
     private var baseTitle: String { title.components(separatedBy: " · ").first ?? title }
@@ -1978,6 +2106,11 @@ struct CachedVideoPlayerView: View {
         if let ep = activeName, !ep.isEmpty { return "\(baseTitle) · \(ep)" }
         return title
     }
+    private var currentChannelName: String? { activeChannelName ?? channelName }
+    private var lineIndexForCurrent: Int {
+        allChannels.firstIndex(where: { $0.episodes.values.contains(activeKey) }) ?? currentLine
+    }
+    private var batchCover: String? { downloadManager.cacheMetadata[realURL]?.coverImage }
 
     private func cachedOriginalURLs() -> Set<String> { downloadManager.statusIndex.cachedKeys }
 
@@ -2021,16 +2154,15 @@ struct CachedVideoPlayerView: View {
                         ReportSheet(videoTitle: displayTitle,
                                     sourceURL: sourceURL ?? activeKey,
                                     episodeURL: activeKey,
-                                    channelName: channelName,
+                                    channelName: currentChannelName,
                                     episodeName: activeName,
                                     realURL: activeKey)
                     }
-                    // ⭐ 修复：原来只设置 showRepairSheet 却没有挂 sheet，"反馈修复"点了没反应
                     .sheet(isPresented: $showRepairSheet) {
                         PlaybackRepairSheet(videoTitle: displayTitle,
                                             sourceURL: sourceURL ?? activeKey,
                                             episodeURL: activeKey,
-                                            channelName: channelName,
+                                            channelName: currentChannelName,
                                             episodeName: activeName,
                                             realURL: activeKey,
                                             onRetry: {
@@ -2041,16 +2173,22 @@ struct CachedVideoPlayerView: View {
                     }
                     .sheet(isPresented: $showEpisodePicker) {
                         EpisodePickerView(episodes: pickerEpisodes,
-                                        currentURL: activeKey,
-                                        cachedOriginalURLs: cachedOriginalURLs(),
-                                        onSelect: { ep in selectEpisode(ep) },
-                                        seriesTitle: baseTitle,
-                                        batchContext: allEpisodes.isEmpty ? nil
-                                            : EpisodeBatchContext.make(seriesTitle: baseTitle,
-                                                                    sourceURL: sourceURL,
-                                                                    cover: downloadManager.cacheMetadata[realURL]?.coverImage,
-                                                                    channelName: channelName,
-                                                                    episodes: allEpisodes))
+                                          currentURL: activeKey,
+                                          cachedOriginalURLs: cachedOriginalURLs(),
+                                          onSelect: { ep in selectEpisode(ep, lineIndex: nil) },
+                                          seriesTitle: baseTitle,
+                                          batchContext: allEpisodes.isEmpty ? nil
+                                              : EpisodeBatchContext.make(seriesTitle: baseTitle,
+                                                                         sourceURL: sourceURL,
+                                                                         cover: batchCover,
+                                                                         channelName: currentChannelName,
+                                                                         episodes: allEpisodes),
+                                          lines: allChannels,
+                                          initialLineIndex: lineIndexForCurrent,
+                                          isLoadingLines: isLoadingLines,
+                                          sourceURL: sourceURL,
+                                          cover: batchCover,
+                                          onSelectInLine: { ep, idx in selectEpisode(ep, lineIndex: idx) })
                             .presentationDetents([.medium, .large])
                     }
 
@@ -2061,7 +2199,7 @@ struct CachedVideoPlayerView: View {
                                 .font(.system(size: 17, weight: .bold))
                                 .foregroundColor(.primary).lineLimit(3)
                             Spacer()
-                            if pickerEpisodes.count > 1 { episodeSelectorButton }
+                            if pickerEpisodes.count > 1 || allChannels.count > 1 { episodeSelectorButton }
                         }
                         .padding(.horizontal, 16).padding(.top, 16)
 
@@ -2111,11 +2249,12 @@ struct CachedVideoPlayerView: View {
         }
         .navigationBarTitleDisplayMode(.inline)
         .sheet(isPresented: $showSubscriptionSheet) { SubscriptionView() }
-        // ⭐ 修复：删除了这里重复绑定 showEpisodePicker 的第二个 .sheet
         .alert(isGlobalEnglishMode ? "Use Free Pass (\(consumeRemaining) left)"
                                    : "今日免费赠送还剩\(consumeRemaining)点",
                isPresented: $showConsumeConfirm) {
-            Button(isGlobalEnglishMode ? "Cancel" : "取消", role: .cancel) {}
+            Button(isGlobalEnglishMode ? "Cancel" : "取消", role: .cancel) {
+                pendingEpisode = nil; pendingLineIndex = nil
+            }
             Button(isGlobalEnglishMode ? "Confirm" : "确认使用") { Task { await consumeAndPlay() } }
         } message: {
             Text(quotaManager.consumeSourceNote(english: isGlobalEnglishMode)
@@ -2142,7 +2281,9 @@ struct CachedVideoPlayerView: View {
         }
         .alert(isGlobalEnglishMode ? "Cellular Network Warning" : "蜂窝网络提示",
                isPresented: $showCellularAlert) {
-            Button(isGlobalEnglishMode ? "Cancel" : "取消", role: .cancel) { pendingOnlineEpisode = nil }
+            Button(isGlobalEnglishMode ? "Cancel" : "取消", role: .cancel) {
+                pendingOnlineEpisode = nil; pendingLineIndex = nil
+            }
             Button(isGlobalEnglishMode ? "Play Anyway" : "允许并播放") {
                 hasWarnedCellularOnlinePlay = true
                 if let ep = pendingOnlineEpisode { resolveAndPlayOnline(ep) }
@@ -2227,7 +2368,9 @@ struct CachedVideoPlayerView: View {
         Button { showEpisodePicker = true } label: {
             HStack(spacing: 4) {
                 Image(systemName: "square.grid.2x2.fill")
-                Text(isGlobalEnglishMode ? "Episodes" : "选集")
+                Text(allChannels.count > 1
+                     ? (isGlobalEnglishMode ? "Episodes / Lines" : "选集 / 线路")
+                     : (isGlobalEnglishMode ? "Episodes" : "选集"))
             }
             .font(.system(size: 12, weight: .semibold))
             .foregroundColor(.accentColor)
@@ -2256,7 +2399,8 @@ struct CachedVideoPlayerView: View {
         }
     }
 
-    /// ⭐ 本地文件播放：若该下载"完成时没扣成点"，先补扣；仅服务器明确点数不足才拦截（断网照常播放，联网后补扣）
+    /// ⭐ 本地播放：① 未完成离线准备的先补做（加密片源内嵌密钥）② 下载完成时没扣成点的先补扣
+    ///   仅服务器明确点数不足才拦截；断网时照常尝试播放，联网后自动补做
     private func playLocal(_ local: URL, positionKey: String, cacheKey: String) {
         let start = {
             hasPlayable = true
@@ -2264,18 +2408,27 @@ struct CachedVideoPlayerView: View {
             engine.prepare(url: local, positionKey: positionKey, isLocal: true, resolver: nil)
             recordPlayback()
         }
-        guard downloadManager.needsCharge(cacheKey) else { start(); return }
+        let needCharge = downloadManager.needsCharge(cacheKey)
+        let needOffline = downloadManager.cacheMetadata[cacheKey]?.offlineReady != true
+        guard needCharge || needOffline else { start(); return }
+
         isResolvingOnline = true
+        let token = activeKey
         Task {
-            let outcome = await downloadManager.settleCharge(for: cacheKey)
-            isResolvingOnline = false
-            if outcome == .quotaExceeded {
-                resolveError = isGlobalEnglishMode
-                    ? "Points ran out when this download finished. 1 pass is required to watch it."
-                    : "该视频下载完成时点数不足，观看需消耗 1 点。可订阅或明天领取点数后再看。"
-                showQuotaExhausted = true
-                return
+            if needOffline { _ = await downloadManager.ensureOfflineReady(for: cacheKey) }
+            if needCharge {
+                let outcome = await downloadManager.settleCharge(for: cacheKey)
+                if outcome == .quotaExceeded {
+                    isResolvingOnline = false
+                    resolveError = isGlobalEnglishMode
+                        ? "Points ran out when this download finished. 1 pass is required to watch it."
+                        : "该视频下载完成时点数不足，观看需消耗 1 点。可订阅或明天领取点数后再看。"
+                    showQuotaExhausted = true
+                    return
+                }
             }
+            isResolvingOnline = false
+            guard activeKey == token else { return }      // 期间用户切了别的集
             start()
         }
     }
@@ -2285,10 +2438,17 @@ struct CachedVideoPlayerView: View {
         didInit = true
         activeName = episodeName
         activeKey = realURL
+        if activeChannelName == nil { activeChannelName = channelName }
         let posKey = downloadManager.cacheMetadata[realURL]?.originalEpisodeURL ?? realURL
 
         if let local = downloadManager.getLocalURL(for: realURL) {
             playLocal(local, positionKey: posKey, cacheKey: realURL)
+        } else if downloadManager.isLocalFileMissing(realURL) && !network.isConnected {
+            // ⭐ 标记已下载但文件已被系统清理：断网时明确告知，不再报莫名其妙的"网络已断开"
+            hasPlayable = false
+            resolveError = isGlobalEnglishMode
+                ? "The downloaded file was removed by the system (low storage). Please re-download it when online."
+                : "本地视频文件已被系统清理（可能存储空间不足），请联网后重新下载"
         } else if let u = URL(string: realURL) {
             hasPlayable = true
             updateNowPlaying()
@@ -2302,23 +2462,46 @@ struct CachedVideoPlayerView: View {
         }
     }
 
+    /// ⭐ 拉全部线路；默认选中「当前这集真正所在的线路」（原来固定用最优线路，可能对不上）
+    @MainActor
     private func loadAllEpisodes() async {
-        guard allEpisodes.isEmpty, let src = sourceURL, !src.isEmpty else { return }
-        let channels = (try? await OVideoAPI.fetchPlaylist(url: src)) ?? []
-        guard let best = optimalSortedChannels(channels, itemName: baseTitle).first else { return }
-        let items = best.episodeItems(ascending: isEpisodeAscending)
-        await MainActor.run {
-            self.allEpisodes = items
-            let orig = downloadManager.cacheMetadata[realURL]?.originalEpisodeURL ?? realURL
-            if items.contains(where: { $0.url == orig }) { self.activeKey = orig }
-        }
+        guard allChannels.isEmpty, let src = sourceURL, !src.isEmpty else { return }
+        isLoadingLines = true
+        let fetched = (try? await OVideoAPI.fetchPlaylist(url: src)) ?? []
+        let name = baseTitle
+        let ranked = await Task.detached(priority: .userInitiated) {
+            optimalSortedChannels(fetched, itemName: name)
+        }.value
+        isLoadingLines = false
+        guard !ranked.isEmpty else { return }
+
+        let orig = downloadManager.cacheMetadata[realURL]?.originalEpisodeURL ?? realURL
+        let idx = ranked.firstIndex(where: { $0.episodes.values.contains(activeKey) })
+            ?? ranked.firstIndex(where: { $0.episodes.values.contains(orig) })
+            ?? 0
+        allChannels = ranked
+        currentLine = idx
+        if activeChannelName == nil { activeChannelName = ranked[idx].name }
+        allEpisodes = ranked[idx].episodeItems(ascending: isEpisodeAscending)
+        if activeKey == realURL, allEpisodes.contains(where: { $0.url == orig }) { activeKey = orig }
     }
 
-    private func selectEpisode(_ ep: VideoEpisodeItem) {
+    private func applyPendingLine() {
+        guard let i = pendingLineIndex else { return }
+        pendingLineIndex = nil
+        guard allChannels.indices.contains(i) else { return }
+        currentLine = i
+        activeChannelName = allChannels[i].name
+        allEpisodes = allChannels[i].episodeItems(ascending: isEpisodeAscending)
+    }
+
+    private func selectEpisode(_ ep: VideoEpisodeItem, lineIndex: Int?) {
         showEpisodePicker = false
         guard ep.url != activeKey else { return }
+        pendingLineIndex = lineIndex
 
         if let entry = localEntry(forOriginal: ep.url) {
+            applyPendingLine()
             activeKey = ep.url; activeName = ep.name; resolveError = nil
             playLocal(entry.url, positionKey: ep.url, cacheKey: entry.key)
             return
@@ -2326,9 +2509,9 @@ struct CachedVideoPlayerView: View {
 
         switch decideVideoAccess(episodeKey: ep.url, auth: authManager, quota: quotaManager) {
         case .allowed:            startOnline(ep)
-        case .needLogin:          showLoginAlert = true
+        case .needLogin:          pendingLineIndex = nil; showLoginAlert = true
         case .needConsume(let r): pendingEpisode = ep; consumeRemaining = r; showConsumeConfirm = true
-        case .exhausted:          showQuotaExhausted = true
+        case .exhausted:          pendingLineIndex = nil; showQuotaExhausted = true
         }
     }
 
@@ -2342,6 +2525,7 @@ struct CachedVideoPlayerView: View {
     }
 
     private func resolveAndPlayOnline(_ ep: VideoEpisodeItem) {
+        applyPendingLine()
         activeKey = ep.url; activeName = ep.name
         resolveError = nil
         engine.beginSwitching()
@@ -2350,6 +2534,7 @@ struct CachedVideoPlayerView: View {
             let resolved = try? await OVideoAPI.resolveRealURL(episodeURL: ep.url)
             await MainActor.run {
                 isResolvingOnline = false
+                guard activeKey == ep.url else { return }
                 if let resolved = resolved, let u = URL(string: resolved) {
                     hasPlayable = true
                     updateNowPlaying()
@@ -2364,7 +2549,6 @@ struct CachedVideoPlayerView: View {
         }
     }
 
-    /// ⭐ 不再立即扣点：标记"播放成功后扣"
     private func consumeAndPlay() async {
         guard let ep = pendingEpisode else { return }
         pendingChargeKey = ep.url
@@ -2396,11 +2580,7 @@ struct CachedVideoPlayerView: View {
     }
 
     private func localEntry(forOriginal original: String) -> (url: URL, key: String)? {
-        if let u = downloadManager.getLocalURL(for: original) { return (u, original) }
-        for (key, meta) in downloadManager.cacheMetadata where meta.originalEpisodeURL == original {
-            if let u = downloadManager.getLocalURL(for: key) { return (u, key) }
-        }
-        return nil
+        downloadManager.localEntry(originalURL: original)
     }
 
     private func updateNowPlaying() {
@@ -2426,8 +2606,9 @@ struct CachedVideoPlayerView: View {
         VideoPlayRecordManager.shared.addRecord(videoTitle: baseTitle,
                                                episodeName: activeName ?? "",
                                                videoURL: originalKey,
-                                               coverImage: downloadManager.cacheMetadata[activeKey]?.coverImage,
-                                               channelName: channelName,
+                                               coverImage: downloadManager.cacheMetadata[activeKey]?.coverImage
+                                                   ?? downloadManager.cacheMetadata[realURL]?.coverImage,
+                                               channelName: currentChannelName,
                                                sourceURL: sourceURL)
     }
 
@@ -2437,7 +2618,7 @@ struct CachedVideoPlayerView: View {
                                               cover: downloadManager.cacheMetadata[activeKey]?.coverImage
                                                   ?? downloadManager.cacheMetadata[realURL]?.coverImage,
                                               episodeName: activeName,
-                                              channelName: channelName)
+                                              channelName: currentChannelName)
     }
 }
 
@@ -2488,41 +2669,106 @@ struct EpisodeBatchContext {
     }
 }
 
-// MARK: - 选集弹窗
+// MARK: - 选集弹窗（⭐ 支持切换线路：在线 / 离线播放 / 批量下载 都按所选线路）
 struct EpisodePickerView: View {
     let episodes: [VideoEpisodeItem]
     let currentURL: String
-    var cachedOriginalURLs: Set<String> = []
+    let cachedOriginalURLs: Set<String>
     let onSelect: (VideoEpisodeItem) -> Void
-    var seriesTitle: String? = nil
-    var batchContext: EpisodeBatchContext? = nil
+    let seriesTitle: String?
+    let batchContext: EpisodeBatchContext?
+    let lines: [OVideoChannel]
+    let initialLineIndex: Int
+    let isLoadingLines: Bool
+    let sourceURL: String?
+    let cover: String?
+    let onSelectInLine: ((VideoEpisodeItem, Int) -> Void)?
 
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject var authManager: AuthManager
     @ObservedObject private var index = HLSDownloadManager.shared.statusIndex
     @ObservedObject private var quotaManager = FreeQuotaManager.shared
     @AppStorage("isGlobalEnglishMode") private var isGlobalEnglishMode = false
+    @AppStorage("OVideo_IsEpisodeAscending") private var isEpisodeAscending = true
 
     @State private var showBatchDownload = false
     @State private var showQueuedToast = false
+    @State private var lineIndex: Int
+    @State private var userPickedLine = false
 
     private let columns = Array(repeating: GridItem(.flexible(), spacing: 10), count: 4)
+
+    init(episodes: [VideoEpisodeItem],
+         currentURL: String,
+         cachedOriginalURLs: Set<String> = [],
+         onSelect: @escaping (VideoEpisodeItem) -> Void,
+         seriesTitle: String? = nil,
+         batchContext: EpisodeBatchContext? = nil,
+         lines: [OVideoChannel] = [],
+         initialLineIndex: Int = 0,
+         isLoadingLines: Bool = false,
+         sourceURL: String? = nil,
+         cover: String? = nil,
+         onSelectInLine: ((VideoEpisodeItem, Int) -> Void)? = nil) {
+        self.episodes = episodes
+        self.currentURL = currentURL
+        self.cachedOriginalURLs = cachedOriginalURLs
+        self.onSelect = onSelect
+        self.seriesTitle = seriesTitle
+        self.batchContext = batchContext
+        self.lines = lines
+        self.initialLineIndex = initialLineIndex
+        self.isLoadingLines = isLoadingLines
+        self.sourceURL = sourceURL
+        self.cover = cover
+        self.onSelectInLine = onSelectInLine
+        _lineIndex = State(initialValue: initialLineIndex)
+    }
+
+    private var safeLine: Int? { lines.indices.contains(lineIndex) ? lineIndex : nil }
+    private var playingLine: Int? { lines.firstIndex { $0.episodes.values.contains(currentURL) } }
+
+    private var shownEpisodes: [VideoEpisodeItem] {
+        if let i = safeLine { return lines[i].episodeItems(ascending: isEpisodeAscending) }
+        return episodes
+    }
+
+    private func lineName(_ i: Int) -> String {
+        isGlobalEnglishMode ? "Line \(i + 1)" : "线路 \(i + 1)"
+    }
+
+    /// 线路模式下用所选线路的真实 channel；否则沿用调用方给的上下文
+    private var effectiveBatch: (ctx: EpisodeBatchContext, ascending: Bool)? {
+        if let i = safeLine, let src = sourceURL, !src.isEmpty, let s = seriesTitle, !s.isEmpty {
+            let ctx = EpisodeBatchContext(item: OVideoItem(seriesName: s, sourceURL: src, cover: cover),
+                                          channel: lines[i],
+                                          channelDisplayName: lineName(i))
+            return (ctx, isEpisodeAscending)
+        }
+        if let b = batchContext { return (b, true) }
+        return nil
+    }
 
     private func downloadStatus(_ ep: VideoEpisodeItem) -> DownloadStatusIndex.Status? {
         if cachedOriginalURLs.contains(ep.url) || index.cachedKeys.contains(ep.url) { return .cached }
         guard let s = seriesTitle, !s.isEmpty else { return nil }
-        return index.statusByTitle["\(s) · \(ep.name)"]
+        let st = index.statusByTitle["\(s) · \(ep.name)"]
+        // 线路模式：其它线路下载的同名集不算本线路已下载（点了会走本线路在线播放）
+        if !lines.isEmpty, st == .cached { return nil }
+        return st
     }
 
     var body: some View {
+        let eps = shownEpisodes
         NavigationView {
             ZStack(alignment: .bottom) {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
-                        if batchContext != nil { headerRow }
+                        if lines.count > 1 || (isLoadingLines && lines.isEmpty) { lineBar }
+                        headerRow(count: eps.count)
 
                         LazyVGrid(columns: columns, spacing: 10) {
-                            ForEach(episodes) { ep in cell(ep) }
+                            ForEach(eps) { ep in cell(ep) }
                         }
                     }
                     .padding(16)
@@ -2533,8 +2779,8 @@ struct EpisodePickerView: View {
                     HStack(spacing: 6) {
                         Image(systemName: "checkmark.circle.fill").foregroundColor(.green)
                         Text(isGlobalEnglishMode
-                             ? "Added to download queue. Check progress in Cache."
-                             : "已加入下载队列，可在「下载管理」查看进度")
+                             ? "Added to download queue. Check progress in Me → Downloads."
+                             : "已加入下载队列，可在「我的 → 下载」查看进度")
                             .foregroundColor(.primary)
                     }
                     .font(.system(size: 13, weight: .medium))
@@ -2553,12 +2799,19 @@ struct EpisodePickerView: View {
                 }
             }
         }
+        // 线路异步加载完成时，若用户还没手动选过，自动对准当前播放线路
+        .onChange(of: lines.count) { _, _ in
+            if !userPickedLine { lineIndex = initialLineIndex }
+        }
+        .onChange(of: initialLineIndex) { _, v in
+            if !userPickedLine { lineIndex = v }
+        }
         .sheet(isPresented: $showBatchDownload) {
-            if let ctx = batchContext {
-                BatchDownloadView(item: ctx.item,
-                                  channel: ctx.channel,
-                                  channelDisplayName: ctx.channelDisplayName,
-                                  isAscending: true,
+            if let b = effectiveBatch {
+                BatchDownloadView(item: b.ctx.item,
+                                  channel: b.ctx.channel,
+                                  channelDisplayName: b.ctx.channelDisplayName,
+                                  isAscending: b.ascending,
                                   onStartDownloads: { flashQueuedToast() })
                     .environmentObject(authManager)
                     .presentationDetents([.medium, .large])
@@ -2567,26 +2820,78 @@ struct EpisodePickerView: View {
         }
     }
 
-    private var headerRow: some View {
+    // MARK: 线路条
+    private var lineBar: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "point.3.connected.trianglepath.dotted")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(.accentColor)
+                Text(isGlobalEnglishMode ? "Lines" : "线路")
+                    .font(.system(size: 14, weight: .bold))
+                if isLoadingLines && lines.isEmpty {
+                    ProgressView().scaleEffect(0.7)
+                    Text(isGlobalEnglishMode ? "Loading lines…" : "正在加载线路…")
+                        .font(.system(size: 12)).foregroundColor(.secondary)
+                }
+            }
+            if lines.count > 1 {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(lines.indices, id: \.self) { i in lineChip(i) }
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+        }
+    }
+
+    private func lineChip(_ i: Int) -> some View {
+        let isSel = i == lineIndex
+        let isPlaying = i == playingLine
+        return Button {
+            withAnimation(.spring(response: 0.3, dampingFraction: 0.75)) {
+                lineIndex = i
+                userPickedLine = true
+            }
+        } label: {
+            HStack(spacing: 4) {
+                if isPlaying {
+                    Image(systemName: "play.fill").font(.system(size: 8, weight: .bold))
+                }
+                Text(lineName(i)).font(.system(size: 12, weight: isSel ? .bold : .medium))
+            }
+            .foregroundColor(isSel ? .accentColor : .secondary)
+            .padding(.horizontal, 12).padding(.vertical, 6)
+            .background(Capsule().fill(isSel ? Color.accentColor.opacity(0.12) : Color.secondary.opacity(0.06)))
+            .overlay(Capsule().stroke(isSel ? Color.accentColor.opacity(0.35) : Color.clear, lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private func headerRow(count: Int) -> some View {
         HStack {
-            Text(isGlobalEnglishMode ? "\(episodes.count) episodes" : "共 \(episodes.count) 集")
+            Text(isGlobalEnglishMode ? "\(count) episodes" : "共 \(count) 集")
                 .font(.system(size: 13, weight: .medium))
                 .foregroundColor(.secondary)
             Spacer()
-            Button { showBatchDownload = true } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "square.and.arrow.down.fill").font(.system(size: 13))
-                    Text(isGlobalEnglishMode ? "Batch" : "批量下载")
-                        .font(.system(size: 12, weight: .bold))
+            if effectiveBatch != nil {
+                Button { showBatchDownload = true } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "square.and.arrow.down.fill").font(.system(size: 13))
+                        Text(isGlobalEnglishMode ? "Batch" : "批量下载")
+                            .font(.system(size: 12, weight: .bold))
+                    }
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 12).padding(.vertical, 7)
+                    .background(Capsule().fill(
+                        LinearGradient(colors: [Color.orange, Color.pink],
+                                       startPoint: .topLeading, endPoint: .bottomTrailing)))
+                    .shadow(color: Color.orange.opacity(0.35), radius: 4, x: 0, y: 2)
                 }
-                .foregroundColor(.white)
-                .padding(.horizontal, 12).padding(.vertical, 7)
-                .background(Capsule().fill(
-                    LinearGradient(colors: [Color.orange, Color.pink],
-                                   startPoint: .topLeading, endPoint: .bottomTrailing)))
-                .shadow(color: Color.orange.opacity(0.35), radius: 4, x: 0, y: 2)
+                .buttonStyle(.plain)
             }
-            .buttonStyle(.plain)
         }
     }
 
@@ -2597,7 +2902,7 @@ struct EpisodePickerView: View {
         let hasQuota = quotaManager.remaining > 0
 
         return Button {
-            onSelect(ep)
+            if let i = safeLine, let cb = onSelectInLine { cb(ep, i) } else { onSelect(ep) }
             dismiss()
         } label: {
             ZStack(alignment: .topTrailing) {

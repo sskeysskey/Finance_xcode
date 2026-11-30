@@ -136,12 +136,16 @@ struct CachedAsyncImage<Content: View>: View {
     }
 }
 
-// MARK: - 瀑布流（⭐ 提前 6 个触发下一页；不再整页监听 dataManager）
+// MARK: - 瀑布流（⭐ 提前 6 个触发下一页；长按卡片可收藏）
 struct WaterfallGridView: View {
     let items: [OVideoItem]
     let dataManager: OVideoDataManager
     var playSource: String = "unknown"
     var onReachEnd: (() -> Void)? = nil
+
+    @ObservedObject private var favorites = VideoFavoriteManager.shared
+    @AppStorage(FavoriteTip.seenKey) private var hasSeenFavoriteTip = false
+    @AppStorage("isGlobalEnglishMode") private var isGlobalEnglishMode = false
 
     private static let prefetchDistance = 6
     private let columns: [GridItem] = [
@@ -159,12 +163,20 @@ struct WaterfallGridView: View {
                 ? [] : Set(items.suffix(Self.prefetchDistance).map(\.url))
             LazyVGrid(columns: columns, spacing: 12) {
                 ForEach(items) { item in
+                    let fav = favorites.isFavorite(item.url)
                     NavigationLink {
                         VideoDetailView(item: item, dataManager: dataManager, playSource: playSource)
                     } label: {
-                        VideoCardView(item: item).equatable()
+                        VideoCardView(item: item, isFavorite: fav).equatable()
                     }
                     .buttonStyle(PlainButtonStyle())
+                    .contextMenu {
+                        Button { toggleFavorite(item) } label: {
+                            Label(fav ? (isGlobalEnglishMode ? "Remove from Favorites" : "取消收藏")
+                                      : (isGlobalEnglishMode ? "Add to Favorites" : "收藏"),
+                                  systemImage: fav ? "heart.slash" : "heart")
+                        }
+                    }
                     .onAppear {
                         if triggerURLs.contains(item.url) { onReachEnd?() }
                     }
@@ -173,15 +185,30 @@ struct WaterfallGridView: View {
             .padding(.horizontal, 10)
         }
     }
+
+    private func toggleFavorite(_ item: OVideoItem) {
+        let added = favorites.toggle(item)
+        OVideoHaptics.favorite(added)
+        var tip: String? = nil
+        if added && !hasSeenFavoriteTip {
+            hasSeenFavoriteTip = true
+            tip = FavoriteTip.text(isGlobalEnglishMode)
+        }
+        // 等长按菜单收起动画结束再弹，避免被菜单遮住
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            OVideoHUD.shared.showFavorite(added: added, tip: tip)
+        }
+    }
 }
 
 // MARK: - 卡片（⭐ Equatable：内容不变不重绘；内容变了一定重绘）
 // ⭐ 封面左上对齐：横图/方图只裁右侧，竖长图只裁底部；评分固定左上、info 固定左下，永不被裁
 struct VideoCardView: View, Equatable {
     let item: OVideoItem
+    var isFavorite: Bool = false
 
     static func == (l: VideoCardView, r: VideoCardView) -> Bool {
-        l.item.hasSameContent(as: r.item)
+        l.isFavorite == r.isFavorite && l.item.hasSameContent(as: r.item)
     }
 
     var body: some View {
@@ -211,6 +238,18 @@ struct VideoCardView: View, Equatable {
                             .padding(.horizontal, 10).padding(.vertical, 3)
                             .background(Capsule().fill(Color.black.opacity(0.65)))
                             .padding(10)
+                    }
+                }
+
+                .overlay(alignment: .topTrailing) {                  // ⭐ 已收藏：右上角小爱心
+                    if isFavorite {
+                        Image(systemName: "heart.fill")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundColor(.white)
+                            .padding(6)
+                            .background(Circle().fill(Color.orange.opacity(0.92)))
+                            .padding(8)
+                            .transition(.scale.combined(with: .opacity))
                     }
                 }
 
@@ -435,8 +474,8 @@ struct VideoBottomBar: View {
                             badge: seriesTrack.unseenCount)
             }.buttonStyle(.plain)
 
-            NavigationLink { VideoCacheView() } label: {
-                BarItemView(icon: "arrow.down.circle.fill", zh: "下载管理", en: "Cache",
+            NavigationLink { MyVideoHubView() } label: {
+                BarItemView(icon: "person.crop.circle.fill", zh: "我的", en: "Me",
                             isEnglish: isGlobalEnglishMode)
             }.buttonStyle(.plain)
 

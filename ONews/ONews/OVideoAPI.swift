@@ -374,6 +374,8 @@ struct VideoCacheMetadata: Codable {
     var chargeEpisodeKey: String? = nil
     /// ⭐ true = 尚未扣点（下载中 / 完成时扣点失败）
     var chargePending: Bool? = nil
+    /// ⭐ true = 已完成离线准备（加密片源的密钥已内嵌 / 确认无需处理），nil/false = 待处理
+    var offlineReady: Bool? = nil
 }
 extension VideoCacheMetadata {
     var groupKey: String {

@@ -347,6 +347,11 @@ struct VideoDetailView: View {
     @State private var loadedChannels: [OVideoChannel] = []
     @State private var isLoadingPlaylist = true
     @State private var sortedChannels: [OVideoChannel] = []   // ⭐ 排序结果只算一次
+    // ⭐ 收藏
+    @ObservedObject private var favorites = VideoFavoriteManager.shared
+    @AppStorage(FavoriteTip.seenKey) private var hasSeenFavoriteTip = false
+    @State private var heartBounce = 0
+    @State private var showFavoriteTip = false
 
     // ⭐ 同系列其它季
     @State private var seasonSiblings: [OVideoItem] = []
@@ -371,19 +376,23 @@ struct VideoDetailView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 24) {
                     headerSection
-                    seasonSection            // ⭐ 新增：同系列各季切换
+                    seasonSection
                     playlistSection
                     detailsSection
                     Spacer(minLength: 40)
                 }
             }
         }
-        .navigationDestination(isPresented: $navigateToSearch) {
-            VideoSearchTabView(
-                dataManager: dataManager,
-                initialKeyword: searchKeyword,
-                autoFocus: false
-            )
+        .overlay(alignment: .topTrailing) {
+            if showFavoriteTip {
+                FavoriteTipBubble(text: FavoriteTip.text(isGlobalEnglishMode)) {
+                    withAnimation(.easeInOut) { showFavoriteTip = false }
+                }
+                .padding(.trailing, 8)
+                .padding(.top, 2)
+                .transition(.scale(scale: 0.6, anchor: .topTrailing).combined(with: .opacity))
+                .zIndex(10)
+            }
         }
         // ⭐ 切换到其它季的详情页
         .navigationDestination(isPresented: $navigateToSeason) {
@@ -395,6 +404,9 @@ struct VideoDetailView: View {
         .toolbar {
             ToolbarItem(placement: .principal) {
                 navTitleView
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                favoriteButton
             }
         }
         .navigationDestination(isPresented: $navigateToPlayer) {
@@ -409,12 +421,13 @@ struct VideoDetailView: View {
                     sourceURL: item.url,
                     episodes: channel.episodeItems(ascending: isEpisodeAscending),
                     playSource: playSource,
-                    chargeOnPlayKey: chargeOnPlayURL == episode.url ? episode.url : nil
+                    chargeOnPlayKey: chargeOnPlayURL == episode.url ? episode.url : nil,
+                    channels: sortedPlaylist
                 )
             }
         }
         .navigationDestination(isPresented: $navigateToCacheView) {
-            VideoCacheView()
+            MyVideoHubView(initialTab: .downloads)
         }
         .sheet(isPresented: $showSubscriptionSheet) {
             SubscriptionView()
@@ -543,6 +556,36 @@ struct VideoDetailView: View {
         .task { await initialLoad() }
     }
 
+    // MARK: - ⭐ 收藏
+    private var favoriteButton: some View {
+        let isFav = favorites.isFavorite(item.url)
+        return Button { toggleFavorite() } label: {
+            Image(systemName: isFav ? "heart.fill" : "heart")
+                .font(.system(size: 18, weight: .semibold))
+                .foregroundStyle(isFav ? Color.orange : Color.primary)
+                .contentTransition(.symbolEffect(.replace))
+                .symbolEffect(.bounce, value: heartBounce)
+                .frame(width: 34, height: 34)
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel(isFav ? (isGlobalEnglishMode ? "Remove from Favorites" : "取消收藏")
+                                  : (isGlobalEnglishMode ? "Add to Favorites" : "收藏"))
+    }
+
+    private func toggleFavorite() {
+        let added = favorites.toggle(item)
+        heartBounce += 1
+        OVideoHaptics.favorite(added)
+        OVideoHUD.shared.showFavorite(added: added)
+        if !added, showFavoriteTip { withAnimation { showFavoriteTip = false } }
+        guard added, !hasSeenFavoriteTip else { return }
+        hasSeenFavoriteTip = true
+        withAnimation(.spring(response: 0.4, dampingFraction: 0.75).delay(0.25)) { showFavoriteTip = true }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5.5) {
+            withAnimation(.easeInOut) { showFavoriteTip = false }
+        }
+    }
+    
     // MARK: - ⭐ 下载按钮点击：单集直接下载 / 多集弹批量界面
     private func handleDownloadTapped() {
         guard selectedChannelIndex < sortedPlaylist.count else {
@@ -564,6 +607,7 @@ struct VideoDetailView: View {
     // MARK: - ⭐ 首屏并行加载（点数 / 剧集列表 / 同系列 三路互不阻塞）
     @MainActor
     private func initialLoad() async {
+        favorites.refreshSnapshot(item)
         scheduleLineHintIfNeeded()
         async let q: Void = refreshQuotaAndBonus()
         async let p: Void = loadPlaylistIfNeeded()

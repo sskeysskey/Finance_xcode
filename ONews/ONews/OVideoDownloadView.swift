@@ -222,6 +222,9 @@ final class HLSDownloadManager: NSObject, ObservableObject, AVAssetDownloadDeleg
     var backgroundCompletionHandler: (() -> Void)?
     /// ⭐ 正在补扣点的 url（防重复扣）
     var chargingURLs = Set<String>()
+    /// ⭐ 离线准备（密钥内嵌）进行中的任务，同一视频并发只跑一次
+    var offlineFixTasks: [String: Task<HLSOfflineKeyFixer.Outcome, Never>] = [:]
+    var lastOfflineSweepAt = Date.distantPast
 
     // =================================================================
     // MARK: - init
@@ -856,7 +859,9 @@ final class HLSDownloadManager: NSObject, ObservableObject, AVAssetDownloadDeleg
     func getLocalURL(for urlString: String) -> URL? {
         guard let bookmark = localBookmarks[urlString] else { return nil }
         var isStale = false
-        return try? URL(resolvingBookmarkData: bookmark, bookmarkDataIsStale: &isStale)
+        guard let u = try? URL(resolvingBookmarkData: bookmark, bookmarkDataIsStale: &isStale) else { return nil }
+        // ⭐ 文件被系统在低存储时清理掉 → 视为不存在，避免"看起来已下载、实际偷偷在线播放"
+        return FileManager.default.fileExists(atPath: u.path) ? u : nil
     }
     func getPendingLocalURL(for urlString: String) -> URL? {
         guard let bookmark = pendingBookmarks[urlString] else { return nil }
@@ -1219,6 +1224,11 @@ final class HLSDownloadManager: NSObject, ObservableObject, AVAssetDownloadDeleg
                     self.localBookmarks[urlString] = bookmark
                     self.saveBookmarks()
                 }
+                if var m = self.cacheMetadata[urlString], m.offlineReady != nil {
+                    m.offlineReady = nil
+                    self.cacheMetadata[urlString] = m
+                    self.saveMetadata()
+                }
 
                 let storedUserId = UserDefaults.standard.string(forKey: "current_user_id")
                 let identity: (userId: String, userType: String) = {
@@ -1265,6 +1275,8 @@ final class HLSDownloadManager: NSObject, ObservableObject, AVAssetDownloadDeleg
                     )
                     // ⭐ 下载成功 → 现在才扣点
                     _ = await HLSDownloadManager.shared.settleCharge(for: urlString)
+                    // ⭐ 趁现在有网，把加密片源的密钥内嵌进包内 → 以后断网也能播
+                    _ = await HLSDownloadManager.shared.ensureOfflineReady(for: urlString)
                 }
 
                 self.pendingBookmarks.removeValue(forKey: urlString)
@@ -1444,7 +1456,10 @@ final class HLSDownloadManager: NSObject, ObservableObject, AVAssetDownloadDeleg
         ) { [weak self] _ in
             self?.updateIdleTimer()
             self?.scheduleReconcile()
-            Task { @MainActor in HLSDownloadManager.shared.settleAllPendingCharges() }
+            Task { @MainActor in
+                HLSDownloadManager.shared.settleAllPendingCharges()
+                HLSDownloadManager.shared.prepareAllOfflineIfNeeded()   // ⭐ 老下载自动补做离线准备
+            }
         }
     }
 }
@@ -1826,7 +1841,7 @@ struct CacheCard: View {
     }
 
     private var cacheListNavigationRow: some View {
-        NavigationLink(destination: VideoCacheView()) {
+        NavigationLink(destination: MyVideoHubView(initialTab: .downloads)) {
             HStack(spacing: 12) {
                 ZStack {
                     Circle().fill(Color.accentColor.opacity(0.1)).frame(width: 36, height: 36)
@@ -1930,6 +1945,8 @@ struct VideoCacheView: View {
 
     /// ⭐ 反向记录「被用户折叠的组」，默认全部展开，新组自动展开，绝不会消失
     @State private var collapsedGroups: Set<String> = []
+    private let embedded: Bool
+    init(embedded: Bool = false) { self.embedded = embedded }
 
     // ---------- 已下载分组（不变） ----------
     private var groupedCachedItems: [CachedSeriesGroup] {
@@ -2009,7 +2026,8 @@ struct VideoCacheView: View {
         }
     }
 
-    var body: some View {
+    @ViewBuilder
+    private var core: some View {
         let cachedGroups = groupedCachedItems
         let dlGroups = downloadingGroups
         ZStack {
@@ -2147,25 +2165,11 @@ struct VideoCacheView: View {
                 .background(Color.clear)
             }
         }
-        .navigationTitle(isGlobalEnglishMode ? "Offline Cache" : "下载管理 ")
-        .navigationBarTitleDisplayMode(.inline)
         .navigationDestination(isPresented: $navigateToCachedPlayer) {
             if let t = cachedPlayTarget {
                 CachedVideoPlayerView(realURL: t.primaryURL, title: t.title,
                                       episodeName: t.episodeName, sourceURL: t.sourceURL,
                                       episodes: t.episodes)
-            }
-        }
-        .toolbar {
-            ToolbarItemGroup(placement: .navigationBarTrailing) {
-                NavigationLink(destination: VideoPlayHistoryView()) {
-                    HStack(spacing: 4) {
-                        Image(systemName: "clock.arrow.circlepath")
-                        Text(isGlobalEnglishMode ? "History" : "观看记录")
-                    }
-                    .font(.system(size: 13, weight: .medium))
-                }
-                NetworkBadge()
             }
         }
         .sheet(isPresented: $showSubscriptionSheet) { SubscriptionView() }
@@ -2183,6 +2187,28 @@ struct VideoCacheView: View {
         .task {
             downloadManager.settleAllPendingCharges()
             await quotaManager.refresh(userId: FreeQuotaManager.currentUserId(auth: authManager))
+        }
+    }
+
+    var body: some View {
+        if embedded {
+            core
+        } else {
+            core
+                .navigationTitle(isGlobalEnglishMode ? "Offline Cache" : "下载管理")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItemGroup(placement: .navigationBarTrailing) {
+                        NavigationLink(destination: VideoPlayHistoryView()) {
+                            HStack(spacing: 4) {
+                                Image(systemName: "clock.arrow.circlepath")
+                                Text(isGlobalEnglishMode ? "History" : "观看记录")
+                            }
+                            .font(.system(size: 13, weight: .medium))
+                        }
+                        NetworkBadge()
+                    }
+                }
         }
     }
 
@@ -2762,8 +2788,11 @@ struct VideoPlayHistoryView: View {
     @State private var consumeRemaining = 0
     @State private var showQuotaExhausted = false
     @State private var chargeKey: String? = nil
+    private let embedded: Bool
+    init(embedded: Bool = false) { self.embedded = embedded }
 
-    var body: some View {
+    @ViewBuilder
+    private var core: some View {
         ZStack {
             LinearGradient(colors: [Color(.systemGroupedBackground), Color.accentColor.opacity(0.02)],
                            startPoint: .top, endPoint: .bottom).ignoresSafeArea()
@@ -2785,14 +2814,19 @@ struct VideoPlayHistoryView: View {
                                     Label(isGlobalEnglishMode ? "Delete" : "删除", systemImage: "trash")
                                 }
                             }
+                            .contextMenu {
+                                Button(role: .destructive) {
+                                    withAnimation { recordManager.removeRecord(record) }
+                                } label: {
+                                    Label(isGlobalEnglishMode ? "Delete" : "删除", systemImage: "trash")
+                                }
+                            }
                     }
                 }
                 .listStyle(PlainListStyle())
                 .background(Color.clear)
             }
         }
-        .navigationTitle(isGlobalEnglishMode ? "Watch History" : "观看记录")
-        .navigationBarTitleDisplayMode(.inline)
         .navigationDestination(isPresented: $navigateToPlayer) {
             if let r = playRecord {
                 VideoPlayerPageView(episodeURL: r.videoURL,
@@ -2800,17 +2834,6 @@ struct VideoPlayHistoryView: View {
                                     coverImage: r.coverImage, channelName: r.channelName,
                                     episodeName: r.episodeName, sourceURL: r.sourceURL,
                                     chargeOnPlayKey: chargeKey == r.videoURL ? r.videoURL : nil)
-            }
-        }
-        .toolbar {
-            if !recordManager.records.isEmpty {
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button(role: .destructive) {
-                        withAnimation { recordManager.clearAll() }
-                    } label: {
-                        Text(isGlobalEnglishMode ? "Clear All" : "清空").foregroundColor(.red)
-                    }
-                }
             }
         }
         .sheet(isPresented: $showSubscriptionSheet) { SubscriptionView() }
@@ -2854,6 +2877,28 @@ struct VideoPlayHistoryView: View {
 
         .task {
             await quotaManager.refresh(userId: FreeQuotaManager.currentUserId(auth: authManager))
+        }
+    }
+
+    var body: some View {
+        if embedded {
+            core
+        } else {
+            core
+                .navigationTitle(isGlobalEnglishMode ? "Watch History" : "观看记录")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    if !recordManager.records.isEmpty {
+                        ToolbarItem(placement: .navigationBarTrailing) {
+                            Button(role: .destructive) {
+                                withAnimation { recordManager.clearAll() }
+                            } label: {
+                                Text(isGlobalEnglishMode ? "Clear All" : "清空")
+                                    .foregroundColor(.red)
+                            }
+                        }
+                    }
+                }
         }
     }
 
@@ -3277,5 +3322,57 @@ extension HLSDownloadManager {
         guard localBookmarks[key] != nil, downloadProgress[key] == nil else { return false }
         guard let u = getLocalURL(for: key) else { return true }
         return !FileManager.default.fileExists(atPath: u.path)
+    }
+}
+
+// MARK: - ⭐ 离线播放准备 / 本地查找
+extension HLSDownloadManager {
+    /// 按「原始剧集 URL」精确查找本地已下载文件（只认本线路，尊重用户的线路选择）
+    func localEntry(originalURL: String) -> (url: URL, key: String)? {
+        if let u = getLocalURL(for: originalURL) { return (u, originalURL) }
+        for (key, meta) in cacheMetadata where meta.originalEpisodeURL == originalURL {
+            if let u = getLocalURL(for: key) { return (u, key) }
+        }
+        return nil
+    }
+
+    /// 已标记"下载完成"但文件已不在（被系统清理）
+    func isLocalFileMissing(_ url: String) -> Bool {
+        localBookmarks[url] != nil && getLocalURL(for: url) == nil
+    }
+
+    /// 确保该下载可以断网播放：加密片源把密钥内嵌进包内。幂等；失败（多半断网）下次再试
+    @MainActor
+    @discardableResult
+    func ensureOfflineReady(for url: String) async -> HLSOfflineKeyFixer.Outcome {
+        if cacheMetadata[url]?.offlineReady == true { return .notNeeded }
+        if let t = offlineFixTasks[url] { return await t.value }
+        guard let local = getLocalURL(for: url) else { return .failed }
+        let t = Task.detached(priority: .userInitiated) {
+            await HLSOfflineKeyFixer.fix(package: local, masterURL: url)
+        }
+        offlineFixTasks[url] = t
+        let r = await t.value
+        offlineFixTasks[url] = nil
+        if r != .failed, var m = cacheMetadata[url] {
+            m.offlineReady = true
+            cacheMetadata[url] = m
+            saveMetadata()
+        }
+        return r
+    }
+
+    /// 回前台时给所有"未完成离线准备"的已下载视频补做一次（60s 节流，串行执行）
+    @MainActor
+    func prepareAllOfflineIfNeeded() {
+        guard Date().timeIntervalSince(lastOfflineSweepAt) > 60 else { return }
+        lastOfflineSweepAt = Date()
+        let pending = localBookmarks.keys.filter { cacheMetadata[$0]?.offlineReady != true }
+        guard !pending.isEmpty else { return }
+        Task { @MainActor in
+            for url in pending.sorted() where self.localBookmarks[url] != nil {
+                _ = await self.ensureOfflineReady(for: url)
+            }
+        }
     }
 }
