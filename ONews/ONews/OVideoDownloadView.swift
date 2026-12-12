@@ -2775,6 +2775,9 @@ struct CachedItemCard: View {
 struct VideoPlayHistoryView: View {
     @ObservedObject private var recordManager = VideoPlayRecordManager.shared
     @AppStorage("isGlobalEnglishMode") private var isGlobalEnglishMode = false
+    // ⭐ 新增：详情页所需的数据源 & 跳转状态（与收藏页一致）
+    @EnvironmentObject private var dataManager: OVideoDataManager
+    @State private var openItem: OVideoItem? = nil
 
     @EnvironmentObject var authManager: AuthManager
     @ObservedObject private var quotaManager = FreeQuotaManager.shared
@@ -2802,8 +2805,9 @@ struct VideoPlayHistoryView: View {
             } else {
                 List {
                     ForEach(recordManager.records) { record in
-                        Button { attemptPlay(record) } label: { recordRow(record) }
-                            .buttonStyle(.plain)
+                        recordRow(record)
+                            .contentShape(Rectangle())                 // 整行都可点
+                            .onTapGesture { openDetail(record) }       // ⭐ 点其他区域 → 详情页
                             .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
                             .listRowBackground(Color.clear)
                             .listRowSeparator(.hidden)
@@ -2836,6 +2840,9 @@ struct VideoPlayHistoryView: View {
                                     chargeOnPlayKey: chargeKey == r.videoURL ? r.videoURL : nil)
             }
         }
+        .navigationDestination(item: $openItem) { item in
+            VideoDetailView(item: item, dataManager: dataManager, playSource: "history")
+        }
         .sheet(isPresented: $showSubscriptionSheet) { SubscriptionView() }
         .alert(isGlobalEnglishMode ? "Use Free Pass (\(consumeRemaining) left)"
                                    : "今日免费赠送还剩\(consumeRemaining)点",
@@ -2845,9 +2852,7 @@ struct VideoPlayHistoryView: View {
                 Task { await consumeAndPlay() }
             }
         } message: {
-            Text(quotaManager.consumeSourceNote(english: isGlobalEnglishMode)
-                 + "\n" + quotaManager.remainingSummary(english: isGlobalEnglishMode)
-                 + "\n" + VideoChargeService.playNote(english: isGlobalEnglishMode))
+            Text(consumeMessage)
         }
         .alert(isGlobalEnglishMode ? "Free Passes Used Up (0 left)" : "今日免费额度不足",
                isPresented: $showQuotaExhausted) {
@@ -2902,6 +2907,13 @@ struct VideoPlayHistoryView: View {
         }
     }
 
+    private var consumeMessage: String {
+        let source = quotaManager.consumeSourceNote(english: isGlobalEnglishMode)
+        let remain = quotaManager.remainingSummary(english: isGlobalEnglishMode)
+        let note   = VideoChargeService.playNote(english: isGlobalEnglishMode)
+        return [source, remain, note].joined(separator: "\n")
+    }
+    
     private func attemptPlay(_ record: VideoPlayRecord) {
         switch decideVideoAccess(episodeKey: record.videoURL, auth: authManager, quota: quotaManager) {
         case .allowed:
@@ -2913,6 +2925,18 @@ struct VideoPlayHistoryView: View {
         case .exhausted:
             showQuotaExhausted = true
         }
+    }
+
+    /// ⭐ 由观看记录构造详情页所需的 OVideoItem（与收藏页一样，走 sourceURL 拉取剧集）
+    private func openDetail(_ record: VideoPlayRecord) {
+        guard let src = record.sourceURL, !src.isEmpty else {
+            // 老记录没有 sourceURL，无法进入详情，退化为直接播放
+            attemptPlay(record)
+            return
+        }
+        openItem = OVideoItem(seriesName: record.videoTitle,
+                            sourceURL: src,
+                            cover: record.coverImage)
     }
 
     /// ⭐ 不再立即扣点：真正开始播放后由播放页扣
@@ -2957,8 +2981,16 @@ struct VideoPlayHistoryView: View {
                 .font(.system(size: 11)).foregroundColor(.secondary)
             }
             Spacer()
-            Image(systemName: "play.circle.fill")
-                .font(.system(size: 24)).foregroundColor(.accentColor.opacity(0.8))
+
+            // ⭐ 只有这个按钮（及其周围的点击区域）会播放
+            Button { attemptPlay(record) } label: {
+                Image(systemName: "play.circle.fill")
+                    .font(.system(size: 26))
+                    .foregroundColor(.accentColor.opacity(0.85))
+                    .frame(width: 52, height: 52)     // 扩大点击热区
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.borderless)                  // ⭐ 关键：在 List 行内独立响应点击
         }
         .padding(12)
         .background(

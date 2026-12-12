@@ -236,7 +236,7 @@ func videoSeasonInfo(from name: String) -> (base: String, season: Int)? {
     return (info.base, info.season ?? 999)
 }
 
-// MARK: - ⭐ 单集名解析（原 VideoDetailView.parseSeasonAndEpisode，改为全局纯函数）
+// MARK: - ⭐ 单集名解析
 struct VideoEpisodeParse {
     let season: Int?
     let episode: Int?
@@ -299,7 +299,7 @@ func rankVideoChannels(_ channels: [OVideoChannel], itemName: String?) -> [OVide
 
 // MARK: - 视频详情页
 struct VideoDetailView: View {
-    let item: OVideoItem
+    @State private var item: OVideoItem
     let dataManager: OVideoDataManager
     var playSource: String = "unknown"
     private let downloadManager = HLSDownloadManager.shared
@@ -369,6 +369,16 @@ struct VideoDetailView: View {
 
     private var cachedOriginalURLs: Set<String> { downloadIndex.cachedKeys }
     
+    init(item: OVideoItem, dataManager: OVideoDataManager, playSource: String = "unknown") {
+        // ⭐ 入口给的是简版（如「最近观看」）→ 先用本地收藏 / 快照库还原完整信息，瞬间显示，不再等网络
+        let initial: OVideoItem = item.isSparse
+            ? MainActor.assumeIsolated { OVideoItem.localFullVersion(of: item) }
+            : item
+        _item = State(initialValue: initial)
+        self.dataManager = dataManager
+        self.playSource = playSource
+    }
+    
     var body: some View {
         ZStack {
             blurBackgroundSection
@@ -428,6 +438,12 @@ struct VideoDetailView: View {
         }
         .navigationDestination(isPresented: $navigateToCacheView) {
             MyVideoHubView(initialTab: .downloads)
+        }
+        // ⭐ 点击导演 / 主演名字 → 以该名字为关键词进入搜索页（修复：此前缺少目的地，点了没反应）
+        .navigationDestination(isPresented: $navigateToSearch) {
+            VideoSearchTabView(dataManager: dataManager,
+                               initialKeyword: searchKeyword,
+                               autoFocus: false)
         }
         .sheet(isPresented: $showSubscriptionSheet) {
             SubscriptionView()
@@ -608,11 +624,33 @@ struct VideoDetailView: View {
     @MainActor
     private func initialLoad() async {
         favorites.refreshSnapshot(item)
+        // ⭐ 拿到完整数据就存快照，供「最近观看」等入口下次瞬间打开
+        if !item.isSparse { OVideoItemSnapshotStore.shared.save(item) }
         scheduleLineHintIfNeeded()
         async let q: Void = refreshQuotaAndBonus()
         async let p: Void = loadPlaylistIfNeeded()
         async let s: Void = loadSeasonSiblingsIfNeeded()
-        _ = await (q, p, s)
+        async let h: Void = hydrateItemIfNeeded()
+        _ = await (q, p, s, h)
+    }
+
+    // MARK: - ⭐ 信息不全时补全（最近观看等入口只带了 name / url / image）
+    private var isSparseItem: Bool {
+        item.intro == nil && item.director == nil && item.cast == nil
+            && item.types == nil && item.ratings == nil
+    }
+
+    @MainActor
+    private func hydrateItemIfNeeded() async {
+        guard isSparseItem else { return }
+        let uid = FreeQuotaManager.currentUserId(auth: authManager)
+        // 兜底：本地没有快照的老记录，用片名搜索，再按 url 精确匹配
+        let results = await dataManager.search(keyword: item.name, userId: uid)
+        if Task.isCancelled { return }
+        guard let full = results.first(where: { $0.url == item.url }) else { return }
+        withAnimation(.easeInOut(duration: 0.2)) { item = full }   // 渐变过渡，不再生硬跳变
+        favorites.refreshSnapshot(full)
+        OVideoItemSnapshotStore.shared.save(full)                  // ⭐ 下次就是瞬间
     }
 
     @MainActor

@@ -573,18 +573,6 @@ final class OVideoPlayerEngine: ObservableObject, @unchecked Sendable {
             guard let self = self else { return }
             if self.isLocal { self.recoverNow(hard: false) } else { self.recomputePhase() }
         })
-
-        itemNotes.append(nc.addObserver(forName: .AVPlayerItemFailedToPlayToEndTime,
-                                        object: item, queue: .main) { [weak self] note in
-            guard let self = self else { return }
-            let msg = (note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error)?
-                .localizedDescription
-            if self.recoveryAttempts < 2 {
-                self.recoverNow(hard: true)
-            } else {
-                self.fail(with: msg ?? (self.isEnglish ? "Playback interrupted" : "播放中断"))
-            }
-        })
     }
 
     private func teardownItemObservers() {
@@ -599,21 +587,28 @@ final class OVideoPlayerEngine: ObservableObject, @unchecked Sendable {
         guard !isTornDown else { return }
         switch status {
         case .readyToPlay:
-            isPreparing = false
-            if let d = player.currentItem?.duration.seconds, d.isFinite, d > 0 { duration = d }
+            guard let item = player.currentItem else { return }
+            let d = item.duration.seconds
+            if d.isFinite, d > 0 { duration = d }
 
             let saved = PlaybackPositionStore.load(forKey: positionKey)
             var start = pendingStart ?? (saved > 5 ? saved : 0)
             pendingStart = nil
             if duration > 0, start > duration - 10 { start = 0 }
+
             if start > 1 {
-                player.seek(to: CMTime(seconds: start, preferredTimescale: 600))
+                // ⭐ 续播：先 seek、完成后再 play。seek 期间 isPreparing 保持 true → 一直显示 loading，
+                //   不会再出现"画面冻住、没有任何提示"的半秒空白
                 currentTime = start
-            }
-            if autoPlayWhenReady {
-                playAtPreferredRate()
+                player.seek(to: CMTime(seconds: start, preferredTimescale: 600)) { [weak self, weak item] _ in
+                    onMainThread {
+                        guard let self = self, let item = item,
+                              !self.isTornDown, self.player.currentItem === item else { return }
+                        self.finishPreparing()
+                    }
+                }
             } else {
-                autoPlayWhenReady = true
+                finishPreparing()
             }
             recomputePhase()
 
@@ -630,6 +625,17 @@ final class OVideoPlayerEngine: ObservableObject, @unchecked Sendable {
         default:
             recomputePhase()
         }
+    }
+
+    /// ⭐ 准备阶段结束（item 就绪，且续播 seek 已完成）→ 真正开始播放
+    private func finishPreparing() {
+        isPreparing = false
+        if autoPlayWhenReady {
+            playAtPreferredRate()
+        } else {
+            autoPlayWhenReady = true
+        }
+        recomputePhase()
     }
 
     private func fail(with msg: String) {
@@ -2115,10 +2121,13 @@ struct CachedVideoPlayerView: View {
     private func cachedOriginalURLs() -> Set<String> { downloadManager.statusIndex.cachedKeys }
 
     private var showSpinner: Bool {
-        resolveError == nil && (isResolvingOnline || engine.isBusyForUI)
+        // ⭐ 首帧（还没开始初始化）也显示 loading，不再黑屏 / 闪"无法播放"
+        resolveError == nil && (!didInit || isResolvingOnline || engine.isBusyForUI)
     }
     private var spinnerText: String {
-        isResolvingOnline ? (isGlobalEnglishMode ? "Loading…" : "正在加载…") : engine.busyText
+        (!didInit || isResolvingOnline)
+            ? (isGlobalEnglishMode ? "Loading…" : "正在加载…")
+            : engine.busyText
     }
 
     var body: some View {
@@ -2133,7 +2142,7 @@ struct CachedVideoPlayerView: View {
                     if hasPlayable {
                         OVideoPlayerSurface(engine: engine,
                                             onFullScreenChanged: { full in isPlayerFullScreen = full })
-                    } else if resolveError == nil && !isResolvingOnline {
+                    } else if didInit && resolveError == nil && !isResolvingOnline {
                         Text(isGlobalEnglishMode ? "Unable to play" : "无法播放")
                             .foregroundColor(.white)
                     }
@@ -2297,7 +2306,13 @@ struct CachedVideoPlayerView: View {
         .onAppear {
             NotificationPermissionManager.shared.suppress(true)
             engine.hostVisible = true
-            if !engine.reviveIfNeeded() { startInitialPlaybackIfNeeded() }
+            if !engine.reviveIfNeeded() {
+                // ⭐ 延后一个 runloop：先把 loading 首帧画出来，再创建 AVPlayerViewController / 装载本地包
+                DispatchQueue.main.async {
+                    guard engine.hostVisible else { return }   // 期间已退出页面就不再启动
+                    startInitialPlaybackIfNeeded()
+                }
+            }
         }
         .onChange(of: engine.offerManualRetry) { _, offer in
             if offer, !engine.isLocal { requestRepairSheet() }
@@ -2399,37 +2414,48 @@ struct CachedVideoPlayerView: View {
         }
     }
 
-    /// ⭐ 本地播放：① 未完成离线准备的先补做（加密片源内嵌密钥）② 下载完成时没扣成点的先补扣
-    ///   仅服务器明确点数不足才拦截；断网时照常尝试播放，联网后自动补做
+    /// ⭐ 本地播放
+    ///  ① 未完成离线准备（加密片源内嵌密钥）的先补做，期间显示 loading（一次性成本，完成后永久免）
+    ///  ② 下载完成时没扣成点的，【后台】补扣：不再阻塞起播；仅服务器明确"点数不足"时冻结播放并提示
+    ///  断网时照常尝试播放，联网后自动补做
     private func playLocal(_ local: URL, positionKey: String, cacheKey: String) {
-        let start = {
+        let token = activeKey
+        let needCharge = downloadManager.needsCharge(cacheKey)
+        let needOffline = downloadManager.cacheMetadata[cacheKey]?.offlineReady != true
+
+        func start() {
             hasPlayable = true
             updateNowPlaying()
             engine.prepare(url: local, positionKey: positionKey, isLocal: true, resolver: nil)
             recordPlayback()
         }
-        let needCharge = downloadManager.needsCharge(cacheKey)
-        let needOffline = downloadManager.cacheMetadata[cacheKey]?.offlineReady != true
-        guard needCharge || needOffline else { start(); return }
+
+        func settleChargeInBackground() {
+            guard needCharge else { return }
+            Task {
+                let outcome = await downloadManager.settleCharge(for: cacheKey)
+                guard outcome == .quotaExceeded, activeKey == token else { return }
+                engine.holdPlayback()
+                resolveError = isGlobalEnglishMode
+                    ? "Points ran out when this download finished. 1 pass is required to watch it."
+                    : "该视频下载完成时点数不足，观看需消耗 1 点。可订阅或明天领取点数后再看。"
+                showQuotaExhausted = true
+            }
+        }
+
+        guard needOffline else {
+            start()
+            settleChargeInBackground()
+            return
+        }
 
         isResolvingOnline = true
-        let token = activeKey
         Task {
-            if needOffline { _ = await downloadManager.ensureOfflineReady(for: cacheKey) }
-            if needCharge {
-                let outcome = await downloadManager.settleCharge(for: cacheKey)
-                if outcome == .quotaExceeded {
-                    isResolvingOnline = false
-                    resolveError = isGlobalEnglishMode
-                        ? "Points ran out when this download finished. 1 pass is required to watch it."
-                        : "该视频下载完成时点数不足，观看需消耗 1 点。可订阅或明天领取点数后再看。"
-                    showQuotaExhausted = true
-                    return
-                }
-            }
+            _ = await downloadManager.ensureOfflineReady(for: cacheKey)
             isResolvingOnline = false
             guard activeKey == token else { return }      // 期间用户切了别的集
             start()
+            settleChargeInBackground()
         }
     }
 

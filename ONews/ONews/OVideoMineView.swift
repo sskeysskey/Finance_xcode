@@ -232,13 +232,13 @@ private struct BubbleArrow: Shape {
 
 // MARK: - 「我的」三栏
 enum MyVideoTab: Int, CaseIterable, Hashable {
-    case downloads, favorites, history
+    case history, favorites, downloads
 
     func title(_ en: Bool) -> String {
         switch self {
         case .downloads: return en ? "Downloads" : "下载"
         case .favorites: return en ? "Favorites" : "收藏"
-        case .history:   return en ? "History" : "观看记录"
+        case .history:   return en ? "History" : "最近观看"
         }
     }
     var icon: String {
@@ -264,16 +264,12 @@ struct MyVideoHubView: View {
     @AppStorage("isGlobalEnglishMode") private var isGlobalEnglishMode = false
 
     @State private var selected: MyVideoTab
-    @State private var scrolled: MyVideoTab?
-    @State private var didAlign = false
     @State private var showClearHistory = false
     @Namespace private var ns
 
-    /// initialTab 为 nil 时按「有内容优先：下载 → 收藏 → 观看」自动选择
     init(initialTab: MyVideoTab? = nil) {
         let t = initialTab ?? MyVideoHubView.preferredTab()
         _selected = State(initialValue: t)
-        _scrolled = State(initialValue: t)
     }
 
     static func preferredTab() -> MyVideoTab {
@@ -295,42 +291,31 @@ struct MyVideoHubView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            tabHeader
-            Divider().opacity(0.4)
+        ZStack {
+            VideoCacheView(embedded: true)
+                .opacity(selected == .downloads ? 1 : 0)
+                .allowsHitTesting(selected == .downloads)
+                .accessibilityHidden(selected != .downloads)
 
-            ScrollViewReader { proxy in
-                ScrollView(.horizontal) {
-                    // ⚠️ 刻意用非 Lazy 的 HStack：子页面内的 navigationDestination 不能放在 Lazy 容器里
-                    HStack(spacing: 0) {
-                        VideoCacheView(embedded: true)
-                            .containerRelativeFrame(.horizontal)
-                            .id(MyVideoTab.downloads)
-                        VideoFavoritesView()
-                            .containerRelativeFrame(.horizontal)
-                            .id(MyVideoTab.favorites)
-                        VideoPlayHistoryView(embedded: true)
-                            .containerRelativeFrame(.horizontal)
-                            .id(MyVideoTab.history)
-                    }
-                    .scrollTargetLayout()
-                }
-                .scrollIndicators(.hidden)
-                .scrollTargetBehavior(.paging)
-                .scrollPosition(id: $scrolled)
-                .onAppear {
-                    guard !didAlign else { return }
-                    didAlign = true
-                    let t = selected
-                    DispatchQueue.main.async {
-                        var tr = Transaction()
-                        tr.disablesAnimations = true
-                        withTransaction(tr) { proxy.scrollTo(t, anchor: .leading) }
-                    }
-                }
-            }
+            VideoFavoritesView()
+                .opacity(selected == .favorites ? 1 : 0)
+                .allowsHitTesting(selected == .favorites)
+                .accessibilityHidden(selected != .favorites)
+
+            VideoPlayHistoryView(embedded: true)
+                .opacity(selected == .history ? 1 : 0)
+                .allowsHitTesting(selected == .history)
+                .accessibilityHidden(selected != .history)
         }
         .background(Color(UIColor.systemGroupedBackground))
+        // ⭐ 底部切换条：放在安全区之上，自动避开 Home Indicator，列表内容也会自动留出空间
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            VStack(spacing: 0) {
+                Divider().opacity(0.4)
+                bottomTabBar
+            }
+            .background(.ultraThinMaterial)
+        }
         .navigationTitle(isGlobalEnglishMode ? "Me" : "我的")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -348,64 +333,65 @@ struct MyVideoHubView: View {
             }
             Button(isGlobalEnglishMode ? "Cancel" : "取消", role: .cancel) {}
         }
-        .onChange(of: scrolled) { _, t in
-            guard let t = t, t != selected else { return }
-            withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) { selected = t }
-        }
     }
 
     private func select(_ t: MyVideoTab) {
         guard t != selected else { return }
-        withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
-            selected = t
-            scrolled = t
-        }
+        withAnimation(.easeInOut(duration: 0.2)) { selected = t }
     }
 
-    private var tabHeader: some View {
+    private var bottomTabBar: some View {
         HStack(spacing: 0) {
             ForEach(MyVideoTab.allCases, id: \.self) { tab in
-                let isSel = tab == selected
-                let c = count(tab)
-                Button { select(tab) } label: {
-                    VStack(spacing: 6) {
-                        HStack(spacing: 5) {
-                            Image(systemName: tab.icon)
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundColor(isSel ? tab.color : .secondary)
-                            Text(tab.title(isGlobalEnglishMode))
-                                .font(.system(size: isSel ? 16 : 15, weight: isSel ? .bold : .medium))
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.8)
-                            if c > 0 {
-                                Text(c > 99 ? "99+" : "\(c)")
-                                    .font(.system(size: 10, weight: .bold, design: .rounded))
-                                    .foregroundColor(.white)
-                                    .padding(.horizontal, 5).padding(.vertical, 1.5)
-                                    .background(Capsule().fill(isSel ? tab.color : Color.secondary.opacity(0.5)))
-                            }
-                        }
-                        .foregroundColor(isSel ? .primary : .secondary)
-
-                        ZStack {
-                            if isSel {
-                                Capsule().fill(tab.color)
-                                    .matchedGeometryEffect(id: "mine_tab_underline", in: ns)
-                                    .frame(width: 28, height: 3)
-                            } else {
-                                Capsule().fill(Color.clear).frame(width: 28, height: 3)
-                            }
-                        }
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 8)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
+                tabButton(tab)
             }
         }
         .padding(.horizontal, 8)
-        .background(.ultraThinMaterial)
+        .padding(.bottom, 4)
+    }
+
+    private func tabButton(_ tab: MyVideoTab) -> some View {
+        let isSel = tab == selected
+        let c = count(tab)
+
+        return Button { select(tab) } label: {
+            VStack(spacing: 4) {
+                // 图标 + 角标
+                ZStack(alignment: .topTrailing) {
+                    Image(systemName: tab.icon)
+                        .font(.system(size: 20, weight: .semibold))
+                        .frame(width: 30, height: 24)
+
+                    if c > 0 {
+                        Text(c > 99 ? "99+" : "\(c)")
+                            .font(.system(size: 9, weight: .bold, design: .rounded))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 4).padding(.vertical, 1)
+                            .background(Capsule().fill(isSel ? tab.color : Color.secondary.opacity(0.6)))
+                            .offset(x: 10, y: -4)
+                    }
+                }
+
+                Text(tab.title(isGlobalEnglishMode))
+                    .font(.system(size: 11, weight: isSel ? .semibold : .regular))
+                    .lineLimit(1)
+            }
+            .foregroundColor(isSel ? tab.color : .secondary)
+            .frame(maxWidth: .infinity)
+            .padding(.top, 8)
+            .padding(.bottom, 2)
+            .contentShape(Rectangle())
+            // 选中指示条放在顶部，贴着分割线
+            .overlay(alignment: .top) {
+                if isSel {
+                    Capsule()
+                        .fill(tab.color)
+                        .frame(width: 28, height: 3)
+                        .matchedGeometryEffect(id: "mine_tab_underline", in: ns)
+                }
+            }
+        }
+        .buttonStyle(.plain)
     }
 }
 
