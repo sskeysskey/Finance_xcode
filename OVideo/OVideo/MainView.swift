@@ -186,18 +186,32 @@ enum Route: Hashable {
 @MainActor
 final class AppState: ObservableObject {
     static let shared = AppState()
-    @Published var selection: SidebarItem? = .category("Featured")
+
+    @Published var selection: SidebarItem? = .category("Featured") {
+        didSet {
+            guard selection != oldValue else { return }
+            // ⭐ 切走前保存当前栏目的导航栈（如打开的详情页），切回来时原样恢复
+            if let old = oldValue { sectionPaths[old] = path }
+            path = selection.flatMap { sectionPaths[$0] } ?? NavigationPath()
+        }
+    }
     @Published var path = NavigationPath()
+    /// ⭐ 每个栏目各自的导航栈
+    private var sectionPaths: [SidebarItem: NavigationPath] = [:]
+
     @Published var sort: VideoSortOption = {
         VideoSortOption(rawValue: UserDefaults.standard.string(forKey: "GW_Sort") ?? "date") ?? .date
     }() { didSet { UserDefaults.standard.set(sort.rawValue, forKey: "GW_Sort") } }
     @Published var searchFocusToken = 0
     @Published var showSubscription = false
-    @Published var keyword = ""                 // ⭐ 全局搜索关键词
+    @Published var keyword = ""
     private init() {}
 
-    func go(_ item: SidebarItem) { path = NavigationPath(); selection = item }
-    /// ⭐ 只让搜索框重新获得焦点，不再跳到搜索页
+    /// ⭐ 不再无条件清空导航栈，由 selection 的 didSet 负责按栏目存取
+    func go(_ item: SidebarItem) {
+        if selection == item { path = NavigationPath() } else { selection = item }
+    }
+
     func focusSearch() { searchFocusToken += 1 }
 
     func openSupport(type: String? = nil, threadKey: String? = nil) {
@@ -219,12 +233,14 @@ struct RootView: View {
     @ObservedObject var support = SupportChatManager.shared      // ⭐ 替代 ReplyCenter
     @FocusState private var searchFocused: Bool     // ⭐ 新增
     @State private var loadedCategories: Set<String> = []     // ⭐ 已访问过的频道
+    @State private var filterVisited = false          // ⭐ 分类检索是否已访问过（已访问则常驻）
 
     private var categoryTitle: String {
-        if case .category(let c)? = app.selection {
-            return config.categoryDisplayName(c, english: lang.isEnglish)
+        switch app.selection {
+        case .category(let c)?: return config.categoryDisplayName(c, english: lang.isEnglish)
+        case .filter?:           return lang.t("分类检索", "Filter")
+        default:                 return ""
         }
-        return ""
     }
 
     private var categorySubtitle: String {
@@ -234,6 +250,7 @@ struct RootView: View {
 
     private func markLoaded(_ s: SidebarItem?) {
         if case .category(let c)? = s { loadedCategories.insert(c) }
+        if s == .filter { filterVisited = true }        // ⭐
     }
 
     var body: some View {
@@ -419,10 +436,17 @@ struct RootView: View {
                 .navigationTitle(categoryTitle)
                 .navigationSubtitle(categorySubtitle)
 
+                // ⭐ 分类检索常驻层：访问过后一直保留，切换只改 opacity，滚动位置和结果都不会丢
+                if filterVisited {
+                    FilterView(isActive: app.selection == .filter)
+                        .opacity(app.selection == .filter ? 1 : 0)
+                        .allowsHitTesting(app.selection == .filter)
+                        .accessibilityHidden(app.selection != .filter)
+                }
+
                 // 其他页面（放在频道层之后，标题优先取它们的）
                 switch app.selection {
-                case .category:        EmptyView()                 // 由常驻层显示
-                case .filter:          FilterView()
+                case .category, .filter: EmptyView()          // ⭐ 由常驻层显示
                 case .search:          SearchView()
                 case .follow:          FollowView()
                 case .downloads:       DownloadsView()

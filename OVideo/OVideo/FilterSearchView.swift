@@ -28,6 +28,7 @@ enum FilterStateStore {
 }
 
 struct FilterView: View {
+    var isActive: Bool = true 
     @EnvironmentObject var data: VideoDataManager
     @EnvironmentObject var auth: AuthManager
     @EnvironmentObject var lang: LanguageManager
@@ -48,12 +49,14 @@ struct FilterView: View {
     @State private var regions: [String] = []
     /// ⭐ 每次 reload +1；过期请求（旧筛选条件）的结果直接丢弃，避免串数据
     @State private var generation = 0
+    @State private var loadedSignature: String?    // ⭐ 上次已加载的筛选签名
 
     private var signature: String {
         "\(category ?? "")|\(type ?? "")|\(year.map(String.init) ?? "")|\(region ?? "")|\(sort.rawValue)|\(config.effectiveMaxYear ?? -1)|\(data.cacheEpoch)"
     }
 
-    init() {
+    init(isActive: Bool = true) {                   // ⭐ 修改
+        self.isActive = isActive
         let s = FilterStateStore.load()
         _category = State(initialValue: s.category)
         _type     = State(initialValue: s.type)
@@ -95,17 +98,26 @@ struct FilterView: View {
             .layoutPriority(1)
             Divider()
             VideoGrid(items: results,
-                      loading: loading,
-                      errorText: results.isEmpty ? loadError : nil,
-                      hasMore: hasMore,                 // ⭐ 提供「加载更多」兜底按钮
-                      onRetry: { Task { await reload() } },
-                      onReachEnd: { Task { await more() } })
+                loading: loading,
+                errorText: results.isEmpty ? loadError : nil,
+                hasMore: hasMore,
+                onRetry: { Task { await reload() } },
+                onReachEnd: {
+                    guard isActive else { return }      // ⭐ 隐藏时不翻页
+                    Task { await more() }
+                })
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .navigationTitle(lang.t("分类检索", "Filter"))
+        // .navigationTitle(lang.t("分类检索", "Filter"))
         .task { await loadOptions() }
-        .task(id: signature) { await reload() }
+        // ⭐ 切回来时 isActive 变化会触发此 task，但签名没变就不重新加载，保留结果与滚动位置
+        .task(id: "\(isActive)|\(signature)") {
+            guard isActive, loadedSignature != signature else { return }
+            await reload()
+            // 只有未被取消（完整加载完）才记为已加载；否则下次显示时重新加载
+            if !Task.isCancelled { loadedSignature = signature }
+        }
         // ⭐ 任何筛选条件变化都写入存储（包括"重置"）
         .onChangeCompat(of: filterState) { FilterStateStore.save($0) }
     }
@@ -147,15 +159,21 @@ struct FilterView: View {
         let gen = generation
         loading = true; loadError = nil
         page = 0; hasMore = true; results = []
+
         let (i, m, err) = await data.filter(category: category, type: type, year: year, region: region,
                                             sort: sort, page: 0, userId: auth.userIdentifier)
-        // ⭐ 已被更新的筛选条件取代 / 任务被取消 → 丢弃结果，不改任何状态
-        guard gen == generation, !Task.isCancelled else { return }
+
+        // 被更新的 reload 取代：由新的那次负责收尾，这里不动状态
+        guard gen == generation else { return }
+        loading = false
+
+        // 被切走取消：loading 已复位，结果留空，且不记为已加载
+        guard !Task.isCancelled else { return }
+
         results = i
         hasMore = m
-        page = (err == nil) ? 1 : 0          // ⭐ 失败时不跳页，重试仍从第 0 页开始
+        page = (err == nil) ? 1 : 0
         loadError = err
-        loading = false
     }
 
     private func more() async {

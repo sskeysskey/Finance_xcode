@@ -111,12 +111,10 @@ struct DownloadsView: View {
     private func openDetail(_ it: DownloadItem) {
         let title = it.seriesTitle.isEmpty ? it.title : it.seriesTitle
         Task {
-            // 没有来源地址（老数据等）时，退化为按片名搜索
             guard let src = it.sourceURL, !src.isEmpty else {
                 app.path.append(Route.search(title))
                 return
             }
-            // 详情接口失败时用本地已有信息兜底
             let item = await VideoAPI.fetchDetail(url: src)
                 ?? VideoItem(seriesName: title, sourceURL: src, cover: it.cover)
             app.path.append(Route.detail(item))
@@ -125,7 +123,6 @@ struct DownloadsView: View {
 
     private func row(_ it: DownloadItem) -> some View {
         HStack(spacing: 12) {
-            // ⭐ 图片 + 文字：点击 → 详情页
             Button { openDetail(it) } label: {
                 HStack(spacing: 12) {
                     CachedImage(url: VideoAPI.coverURL(it.cover))
@@ -154,7 +151,7 @@ struct DownloadsView: View {
             }
             .buttonStyle(.plain)
 
-            Spacer()   // ⭐ 空白区域 → 播放（由外层 onTapGesture 处理）
+            Spacer()
 
             if it.state == .completed {
                 Button { play(it) } label: {
@@ -176,7 +173,6 @@ struct DownloadsView: View {
         .padding(.vertical, 4)
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())
-        // ⭐ 空白处 → 播放（仅已完成的可以离线播放）
         .onTapGesture {
             if it.state == .completed { play(it) }
         }
@@ -210,9 +206,9 @@ struct DownloadsView: View {
 struct DownloadItem: Codable, Identifiable, Hashable {
     enum State: String, Codable { case queued, preparing, downloading, paused, completed, failed }
     var id: String
-    var episodeKey: String       // 原始播放页 URL（解锁/去重判断）
-    var mediaURL: String         // 解析后的 m3u8
-    var title: String            // "剧名 · 第01集"
+    var episodeKey: String
+    var mediaURL: String
+    var title: String
     var seriesTitle: String
     var episodeName: String
     var cover: String?
@@ -224,59 +220,108 @@ struct DownloadItem: Codable, Identifiable, Hashable {
     var state: State = .queued
     var createdAt: Date = Date()
     var errorText: String?
+    /// ⭐ 已通过离线校验（播放列表里不再有网络地址 + 文件齐全）
+    var offlineReady: Bool?
 
     var progress: Double { total > 0 ? min(1, Double(done) / Double(total)) : 0 }
     var groupKey: String { seriesTitle.isEmpty ? "u:" + id : "s:" + seriesTitle }
 }
 
-/// 分片描述（Sendable，可安全跨并发边界传递）
 private nonisolated struct HLSSegment: Sendable {
     let url: URL
     let file: String
 }
 
-/// 纯网络工具：不属于任何 actor，保证下载不占用主线程
+/// 只触发一次的闸门（用于「最多等 N 秒」）
+private nonisolated final class OnceGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var done = false
+    func fire(_ c: CheckedContinuation<Void, Never>) {
+        lock.lock(); let first = !done; done = true; lock.unlock()
+        if first { c.resume() }
+    }
+}
+
+/// 纯网络工具（独立会话：不写 URLCache，避免分片把磁盘缓存撑爆）
 private nonisolated enum HLSNet {
+    static let session: URLSession = {
+        let c = URLSessionConfiguration.default
+        c.requestCachePolicy = .reloadIgnoringLocalCacheData
+        c.urlCache = nil
+        c.timeoutIntervalForRequest = 30
+        c.timeoutIntervalForResource = 600
+        c.httpMaximumConnectionsPerHost = 8
+        return URLSession(configuration: c)
+    }()
+
     static func request(_ url: URL) -> URLRequest {
         var r = URLRequest(url: url)
         r.timeoutInterval = 30
-        r.cachePolicy = .reloadIgnoringLocalCacheData
         r.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 13_0) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.0 Safari/605.1.15",
                    forHTTPHeaderField: "User-Agent")
         r.setValue("*/*", forHTTPHeaderField: "Accept")
         return r
     }
-    static func data(_ url: URL) async throws -> Data {
-        let (d, resp) = try await URLSession.shared.data(for: request(url))
+    static func fetch(_ url: URL) async throws -> (Data, URL) {
+        let (d, resp) = try await session.data(for: request(url))
         if let h = resp as? HTTPURLResponse, h.statusCode >= 400 { throw URLError(.badServerResponse) }
-        return d
+        return (d, resp.url ?? url)
     }
-    static func text(_ url: URL) async throws -> String {
-        let d = try await data(url)
-        return String(data: d, encoding: .utf8) ?? String(decoding: d, as: UTF8.self)
+    static func data(_ url: URL) async throws -> Data { try await fetch(url).0 }
+    static func text(_ url: URL) async throws -> (String, URL) {
+        let (d, final) = try await fetch(url)
+        return (String(data: d, encoding: .utf8) ?? String(decoding: d, as: UTF8.self), final)
     }
 }
 
-/// m3u8 文本解析（纯函数，无隔离）
 private nonisolated enum M3U8 {
-    static func pickVariant(_ text: String, base: URL) -> URL? {
-        var best: (Int, URL)?
-        let lines = text.components(separatedBy: .newlines)
-        for (i, l) in lines.enumerated() where l.hasPrefix("#EXT-X-STREAM-INF") {
-            var bw = 0
-            if let r = l.range(of: "BANDWIDTH=") {
-                let tail = l[r.upperBound...].prefix { $0.isNumber }
-                bw = Int(tail) ?? 0
+    static let segmentExts: Set<String> = ["ts", "mts", "m2ts", "mp4", "m4s", "m4v", "cmfv",
+                                           "m4a", "cmfa", "aac", "mp3", "ac3", "ec3", "vtt", "webvtt"]
+
+    /// 读取标签属性：[:,]NAME=value 或 NAME="value"（不会误匹配 AVERAGE-BANDWIDTH）
+    static func attr(_ line: String, _ name: String) -> String? {
+        for sep in [":", ","] {
+            guard let r = line.range(of: sep + name + "=") else { continue }
+            let rest = line[r.upperBound...]
+            if rest.hasPrefix("\"") {
+                let body = rest.dropFirst()
+                guard let e = body.firstIndex(of: "\"") else { return nil }
+                return String(body[..<e])
             }
-            var j = i + 1
-            while j < lines.count,
-                  lines[j].trimmingCharacters(in: .whitespaces).isEmpty || lines[j].hasPrefix("#") { j += 1 }
-            guard j < lines.count,
-                  let u = URL(string: lines[j].trimmingCharacters(in: .whitespaces),
-                              relativeTo: base)?.absoluteURL else { continue }
-            if best == nil || bw > best!.0 { best = (bw, u) }
+            return String(rest.prefix { $0 != "," }).trimmingCharacters(in: .whitespaces)
         }
-        return best?.1
+        return nil
+    }
+
+    /// ⭐ 选码率：优先「音视频合流」的变体（独立音轨不会被下载，会导致没声音），其次带宽最高
+    static func pickVariant(_ text: String, base: URL) -> URL? {
+        let lines = text.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }
+        var externalAudio = Set<String>()
+        for l in lines where l.hasPrefix("#EXT-X-MEDIA:") {
+            if attr(l, "TYPE")?.uppercased() == "AUDIO",
+               let uri = attr(l, "URI"), !uri.isEmpty,
+               let g = attr(l, "GROUP-ID") {
+                externalAudio.insert(g)
+            }
+        }
+        var best: (muxed: Bool, bw: Int, url: URL)?
+        for (i, l) in lines.enumerated() where l.hasPrefix("#EXT-X-STREAM-INF") {
+            let bw = Int(attr(l, "BANDWIDTH") ?? "") ?? 0
+            let muxed = attr(l, "AUDIO").map { !externalAudio.contains($0) } ?? true
+            var j = i + 1
+            while j < lines.count, lines[j].isEmpty || lines[j].hasPrefix("#") { j += 1 }
+            guard j < lines.count,
+                  let u = URL(string: lines[j], relativeTo: base)?.absoluteURL else { continue }
+            if let b = best {
+                if (muxed && !b.muxed) || (muxed == b.muxed && bw > b.bw) { best = (muxed, bw, u) }
+            } else {
+                best = (muxed, bw, u)
+            }
+        }
+        if let b = best, !b.muxed {
+            print("⚠️ [下载] 该片源音轨独立，当前只下载视频轨，离线可能无声")
+        }
+        return best?.url
     }
     static func extractURI(_ line: String) -> String? {
         guard let r = line.range(of: "URI=\"") else { return nil }
@@ -288,6 +333,18 @@ private nonisolated enum M3U8 {
         guard let uri = extractURI(line) else { return line }
         return line.replacingOccurrences(of: "URI=\"\(uri)\"", with: "URI=\"\(local)\"")
     }
+    static func segmentExt(_ u: URL, fmp4: Bool) -> String {
+        let e = u.pathExtension.lowercased()
+        return segmentExts.contains(e) ? e : (fmp4 ? "m4s" : "ts")
+    }
+    static func initExt(_ u: URL) -> String {
+        let e = u.pathExtension.lowercased()
+        return ["mp4", "m4s", "m4v", "cmfv", "m4a", "cmfa"].contains(e) ? e : "mp4"
+    }
+    static func isRemote(_ s: String) -> Bool {
+        let l = s.lowercased()
+        return l.hasPrefix("http://") || l.hasPrefix("https://")
+    }
 }
 
 @MainActor
@@ -298,10 +355,14 @@ final class HLSDownloadManager: ObservableObject {
     @Published private(set) var speeds: [String: Double] = [:]
 
     private var running: Set<String> = []
-    private var runTokens: [String: UUID] = [:]   // 每个 item 当前有效的运行令牌
+    private var runTokens: [String: UUID] = [:]
     private var lastBytes: [String: Int64] = [:]
     private var activity: NSObjectProtocol?
     private var timer: Timer?
+    private var offlineChecks: [String: Task<Bool, Never>] = [:]
+    /// ⭐ 分片完成计数先攒在这里，每秒合并一次再发布（原来每个分片都触发整页重绘）
+    private var pendingDone: [String: Int] = [:]
+    private var pendingBytes: [String: Int64] = [:]
 
     private let maxConcurrentDownloads = 2
     private var maxSegmentConcurrency: Int {
@@ -309,7 +370,7 @@ final class HLSDownloadManager: ObservableObject {
         return max(2, min(12, v == 0 ? 6 : v))
     }
 
-    // MARK: 路径（nonisolated，后台线程也能安全取）
+    // MARK: 路径
     nonisolated private var rootDir: URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent(Bundle.main.bundleIdentifier ?? "GWVideo")
@@ -328,7 +389,6 @@ final class HLSDownloadManager: ObservableObject {
             items[i].state = .queued
         }
         save()
-        // ⭐ 先强绑定 self，再进 Task，避免「捕获的 weak self 在并发代码中被引用」
         let t = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
             guard let self else { return }
             Task { @MainActor in self.tick() }
@@ -336,29 +396,58 @@ final class HLSDownloadManager: ObservableObject {
         RunLoop.main.add(t, forMode: .common)
         timer = t
         pump()
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            self?.prepareAllOfflineIfNeeded()
+        }
     }
 
     // MARK: 查询
     func item(forEpisodeKey key: String) -> DownloadItem? { items.first { $0.episodeKey == key } }
     func isQueuedOrDone(_ key: String) -> Bool { item(forEpisodeKey: key) != nil }
 
-    /// 本地 m3u8 文件路径（仅用于「是否已下载」判断；不要直接交给 AVPlayer）
     func localURL(forEpisodeKey key: String) -> URL? {
         guard let it = item(forEpisodeKey: key), it.state == .completed else { return nil }
         let u = playlistURL(it)
         return FileManager.default.fileExists(atPath: u.path) ? u : nil
     }
 
-    /// ⭐ 真正给播放器用的离线地址：
-    /// AVFoundation 不支持用 file:// 播放 HLS（m3u8），因此走本机回环 HTTP 服务器。
-    /// 服务器起不来（例如未开启 Incoming Connections 权限）时退回 file://。
+    /// ⭐ 给播放器用的离线地址（本机回环服务器）
+    ///   ① 起播前快速校验文件齐全；不齐全 → 标记失败（可「继续」补全）并返回 nil（调用方走在线）
+    ///   ② 离线准备最多等 8s，网络差也不会长时间卡在"正在加载"，没做完的后台继续
     func localPlaybackURL(forEpisodeKey key: String) async -> URL? {
-        guard let file = localURL(forEpisodeKey: key) else { return nil }
-        if let u = await LocalHLSServer.shared.playbackURL(forFile: file, root: storageRoot) {
+        guard let it = item(forEpisodeKey: key), it.state == .completed else { return nil }
+        let dir = folderURL(it)
+        let file = playlistURL(it)
+        let root = storageRoot
+        let id = it.id
+        let missing = await Task.detached(priority: .userInitiated) {
+            HLSDownloadManager.missingFileCount(dir)
+        }.value
+        if missing != 0 {
+            markIncomplete(id, missing: missing)
+            return nil
+        }
+        if it.offlineReady != true {
+            let t = Task { await self.ensureOfflineReady(id) }
+            await Self.waitAtMost(seconds: 8, t)
+        }
+        if let u = await LocalHLSServer.shared.playbackURL(forFile: file, root: root) {
             return u
         }
-        print("⚠️ [LocalHLS] 本地服务器不可用，退回 file:// 播放（可能无法起播）")
+        print("⚠️ [LocalHLS] 本地服务器不可用，退回 file:// 播放（可能无法起播，请检查沙盒 Incoming Connections）")
         return file
+    }
+
+    nonisolated private static func waitAtMost(seconds: Double, _ task: Task<Bool, Never>) async {
+        let gate = OnceGate()
+        await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+            Task { _ = await task.value; gate.fire(c) }
+            Task {
+                try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                gate.fire(c)
+            }
+        }
     }
 
     var completedKeys: Set<String> { Set(items.filter { $0.state == .completed }.map(\.episodeKey)) }
@@ -386,7 +475,8 @@ final class HLSDownloadManager: ObservableObject {
 
     func pause(_ id: String) {
         guard let i = items.firstIndex(where: { $0.id == id }) else { return }
-        runTokens[id] = nil                  // 旧 run 立刻失效
+        flushProgress()
+        runTokens[id] = nil
         items[i].state = .paused
         running.remove(id); speeds[id] = 0
         save(); pump()
@@ -394,7 +484,7 @@ final class HLSDownloadManager: ObservableObject {
 
     func resume(_ id: String) {
         guard let i = items.firstIndex(where: { $0.id == id }),
-            items[i].state == .paused || items[i].state == .failed else { return }
+              items[i].state == .paused || items[i].state == .failed else { return }
         items[i].state = .queued; items[i].errorText = nil
         save(); pump()
     }
@@ -406,8 +496,9 @@ final class HLSDownloadManager: ObservableObject {
 
     func delete(_ id: String) {
         guard let i = items.firstIndex(where: { $0.id == id }) else { return }
-        runTokens[id] = nil                  // 旧 run 失效
+        runTokens[id] = nil
         running.remove(id)
+        pendingDone[id] = nil; pendingBytes[id] = nil
         try? FileManager.default.removeItem(at: folderURL(items[i]))
         items.remove(at: i)
         speeds[id] = nil; lastBytes[id] = nil
@@ -418,11 +509,123 @@ final class HLSDownloadManager: ObservableObject {
         NSWorkspace.shared.activateFileViewerSelecting([folderURL(it)])
     }
 
+    // MARK: 离线校验
+    private func markIncomplete(_ id: String, missing: Int) {
+        guard let i = items.firstIndex(where: { $0.id == id }) else { return }
+        items[i].state = .failed
+        items[i].offlineReady = nil
+        items[i].errorText = missing < 0
+            ? T("本地播放列表丢失，点 ▶ 重新补全", "Local playlist missing, tap ▶ to repair")
+            : T("本地缺少 \(missing) 个文件，点 ▶ 补全", "\(missing) local files missing, tap ▶ to repair")
+        save()
+        print("⚠️ [离线校验] \(items[i].title) 文件不完整（\(missing)）")
+    }
+
+    @discardableResult
+    func ensureOfflineReady(_ id: String) async -> Bool {
+        if let t = offlineChecks[id] { return await t.value }
+        guard let it = items.first(where: { $0.id == id }), it.state == .completed else { return false }
+        if it.offlineReady == true { return true }
+        let dir = folderURL(it)
+        let t = Task.detached(priority: .utility) { await HLSDownloadManager.localizeRemoteRefs(dir) }
+        offlineChecks[id] = t
+        let ok = await t.value
+        offlineChecks[id] = nil
+        if ok, let i = items.firstIndex(where: { $0.id == id }), items[i].offlineReady != true {
+            items[i].offlineReady = true
+            save()
+        }
+        return ok
+    }
+
+    func prepareAllOfflineIfNeeded() {
+        let pending = items.filter { $0.state == .completed && $0.offlineReady != true }.map(\.id)
+        guard !pending.isEmpty else { return }
+        Task { @MainActor in
+            for id in pending { await self.ensureOfflineReady(id) }
+        }
+    }
+
+    /// 统计本地播放列表引用的、磁盘上缺失 / 为空的文件数；-1 = 播放列表本身不存在
+    /// - Parameter auxOnly: 只检查 # 标签里的引用（密钥 / init 段），不查分片
+    nonisolated static func missingFileCount(_ dir: URL, auxOnly: Bool = false) -> Int {
+        let list = dir.appendingPathComponent("local.m3u8")
+        guard let text = try? String(contentsOf: list, encoding: .utf8) else { return -1 }
+        let fm = FileManager.default
+        var checked = Set<String>()
+        var missing = 0
+        func check(_ rel: String) {
+            guard !rel.isEmpty, checked.insert(rel).inserted else { return }
+            if let u = URL(string: rel), let s = u.scheme, !s.isEmpty { return }   // 网络 / data 地址交给离线校验
+            let p = dir.appendingPathComponent(rel).path
+            let sz = ((try? fm.attributesOfItem(atPath: p))?[.size] as? NSNumber)?.int64Value ?? 0
+            if sz <= 0 { missing += 1 }
+        }
+        for raw in text.components(separatedBy: .newlines) {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty { continue }
+            if line.hasPrefix("#") {
+                if let u = M3U8.extractURI(line) { check(u) }
+            } else if !auxOnly {
+                check(line)
+            }
+        }
+        return missing
+    }
+
+    /// ⭐ 播放列表里残留的网络地址（密钥 / init 段 / 字幕等）下载到本地并改写，补 ENDLIST。
+    ///   幂等；返回 true = 已完全不依赖网络
+    nonisolated static func localizeRemoteRefs(_ dir: URL) async -> Bool {
+        let file = dir.appendingPathComponent("local.m3u8")
+        guard let text = try? String(contentsOf: file, encoding: .utf8) else { return false }
+        var lines = text.components(separatedBy: "\n")
+        var changed = false
+        var allOK = true
+        var cache: [String: String] = [:]
+        let fm = FileManager.default
+        try? fm.createDirectory(at: dir.appendingPathComponent("keys"), withIntermediateDirectories: true)
+        try? fm.createDirectory(at: dir.appendingPathComponent("segments"), withIntermediateDirectories: true)
+
+        for i in lines.indices {
+            let line = lines[i].trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty { continue }
+            if line.hasPrefix("#") {
+                guard let uri = M3U8.extractURI(line), M3U8.isRemote(uri), let u = URL(string: uri) else { continue }
+                if let name = cache[uri] {
+                    lines[i] = M3U8.replaceURI(line, with: name); changed = true; continue
+                }
+                let isKey = line.hasPrefix("#EXT-X-KEY") || line.hasPrefix("#EXT-X-SESSION-KEY")
+                let tag = String(UUID().uuidString.prefix(8)).lowercased()
+                let name = isKey ? "keys/fix_\(tag).key"
+                                 : "segments/fix_\(tag).\(u.pathExtension.isEmpty ? "bin" : u.pathExtension)"
+                guard let d = try? await HLSNet.data(u), !d.isEmpty,
+                      (try? d.write(to: dir.appendingPathComponent(name), options: .atomic)) != nil else {
+                    allOK = false; continue
+                }
+                cache[uri] = name
+                lines[i] = M3U8.replaceURI(line, with: name)
+                changed = true
+            } else if M3U8.isRemote(line) {
+                allOK = false
+            }
+        }
+        if !lines.contains(where: { $0.trimmingCharacters(in: .whitespaces).hasPrefix("#EXT-X-ENDLIST") }) {
+            while let last = lines.last, last.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { lines.removeLast() }
+            lines.append("#EXT-X-ENDLIST")
+            changed = true
+        }
+        if changed {
+            do { try lines.joined(separator: "\n").write(to: file, atomically: true, encoding: .utf8) }
+            catch { allOK = false }
+        }
+        return allOK
+    }
+
     // MARK: 调度
     private func pump() {
         updateActivity()
         while running.count < maxConcurrentDownloads,
-            let next = items.first(where: { $0.state == .queued && !running.contains($0.id) }) {
+              let next = items.first(where: { $0.state == .queued && !running.contains($0.id) }) {
             let id = next.id
             let token = UUID()
             running.insert(id)
@@ -432,9 +635,7 @@ final class HLSDownloadManager: ObservableObject {
     }
 
     private func run(_ id: String, token: UUID) async {
-        // run 本身在 MainActor 上，defer 直接同步执行即可
         defer {
-            // 只有"仍是当前运行"才清理槽位；过期的旧运行什么都不做
             if runTokens[id] == token {
                 runTokens[id] = nil
                 running.remove(id)
@@ -448,12 +649,24 @@ final class HLSDownloadManager: ObservableObject {
             let segs = try await prepare(it)
             if isStale(id, token) { return }
             setState(id, .downloading)
-            try await downloadSegments(id: id, token: token, folder: folderURL(it), segments: segs)
+            let dir = folderURL(it)
+            try await downloadSegments(id: id, token: token, folder: dir, segments: segs)
             if isStale(id, token) { return }
-            setState(id, .completed)
-            save()
 
-            // 下载完成 → 仅加入追踪，不视为已追平
+            let missing = await Task.detached(priority: .utility) {
+                HLSDownloadManager.missingFileCount(dir)
+            }.value
+            if isStale(id, token) { return }
+            if missing != 0 {
+                throw NSError(domain: "GW", code: -2, userInfo: [NSLocalizedDescriptionKey:
+                    T("仍有 \(max(missing, 1)) 个文件未下载成功，点 ▶ 重试",
+                      "\(max(missing, 1)) files failed, tap ▶ to retry")])
+            }
+            let ready = await HLSDownloadManager.localizeRemoteRefs(dir)
+            if isStale(id, token) { return }
+            if let i = items.firstIndex(where: { $0.id == id }) { items[i].offlineReady = ready }
+            setState(id, .completed)
+
             if let src = it.sourceURL {
                 SeriesTrackManager.shared.recordWatch(
                     sourceURL: src,
@@ -463,14 +676,13 @@ final class HLSDownloadManager: ObservableObject {
                     channelName: nil,
                     catchUp: false)
             }
-
             let ident = AuthManager.shared.trackIdentity
             TrackingManager.shared.track(.downloadComplete, userId: ident.id, userType: ident.type,
                                          videoURL: it.episodeKey, videoTitle: it.title)
         } catch is CancellationError {
-            // 暂停 / 删除，不需要处理
         } catch {
             if !isStale(id, token), let i = items.firstIndex(where: { $0.id == id }) {
+                flushProgress()
                 items[i].state = .failed
                 items[i].errorText = error.localizedDescription
                 save()
@@ -479,11 +691,13 @@ final class HLSDownloadManager: ObservableObject {
     }
 
     private func setState(_ id: String, _ s: DownloadItem.State) {
+        flushProgress()
         guard let i = items.firstIndex(where: { $0.id == id }) else { return }
         items[i].state = s; save()
     }
 
     private func setCounts(id: String, total: Int, done: Int, bytes: Int64? = nil) {
+        pendingDone[id] = nil; pendingBytes[id] = nil
         guard let i = items.firstIndex(where: { $0.id == id }) else { return }
         items[i].total = total
         items[i].done = min(done, total)
@@ -491,84 +705,126 @@ final class HLSDownloadManager: ObservableObject {
         save()
     }
 
-    /// 当前运行是否已过期（被暂停、删除，或已被新的运行取代）
-    private func isStale(_ id: String, _ token: UUID) -> Bool {
-        runTokens[id] != token
+    private func updateMediaURL(_ id: String, _ url: String) {
+        guard let i = items.firstIndex(where: { $0.id == id }) else { return }
+        items[i].mediaURL = url
+        save()
     }
+
+    private func isStale(_ id: String, _ token: UUID) -> Bool { runTokens[id] != token }
 
     private func bump(_ id: String, bytes: Int64) {
-        guard let i = items.firstIndex(where: { $0.id == id }) else { return }
-        items[i].done = min(items[i].total, items[i].done + 1)
-        items[i].bytes += bytes
+        pendingDone[id, default: 0] += 1
+        pendingBytes[id, default: 0] += bytes
     }
 
-    // MARK: 准备：拉 m3u8 → 选码率 → 重写为本地播放列表（nonisolated，不卡 UI）
+    /// 把攒下的分片进度一次性写入 items（只发布一次）
+    private func flushProgress() {
+        guard !pendingDone.isEmpty || !pendingBytes.isEmpty else { return }
+        var arr = items
+        for (id, n) in pendingDone {
+            guard let i = arr.firstIndex(where: { $0.id == id }) else { continue }
+            arr[i].done = min(arr[i].total, arr[i].done + n)
+            arr[i].bytes += pendingBytes[id] ?? 0
+        }
+        pendingDone.removeAll(); pendingBytes.removeAll()
+        items = arr
+    }
+
+    // MARK: 准备：拉 m3u8 → 选码率 → 本地化密钥/init → 重写本地播放列表
     nonisolated private func prepare(_ it: DownloadItem) async throws -> [HLSSegment] {
         let dir = folderURL(it)
         let fm = FileManager.default
         try? fm.createDirectory(at: dir.appendingPathComponent("segments"), withIntermediateDirectories: true)
         try? fm.createDirectory(at: dir.appendingPathComponent("keys"), withIntermediateDirectories: true)
 
-        // 已准备过 → 直接读缓存清单（断点续传）
         let manifest = dir.appendingPathComponent("segments.json")
+        let localList = dir.appendingPathComponent("local.m3u8")
+
+        // ⭐ 断点续传：清单 + 本地播放列表都在，且密钥 / init 段齐全，才直接续传
+        var oldCount = 0
         if let d = try? Data(contentsOf: manifest),
            let arr = try? JSONDecoder().decode([[String]].self, from: d), !arr.isEmpty {
             let segs = arr.compactMap { p -> HLSSegment? in
                 guard p.count == 2, let u = URL(string: p[0]) else { return nil }
                 return HLSSegment(url: u, file: p[1])
             }
-            if !segs.isEmpty {
+            oldCount = segs.count
+            if !segs.isEmpty, fm.fileExists(atPath: localList.path),
+               Self.missingFileCount(dir, auxOnly: true) == 0 {
                 let scan = Self.scanExisting(dir, segs)
                 await setCounts(id: it.id, total: segs.count, done: scan.count, bytes: scan.bytes)
                 return segs
             }
+            print("♻️ [下载] 本地播放列表或密钥缺失，重建播放列表: \(it.title)")
         }
 
-        guard var playlistURL = URL(string: it.mediaURL) else { throw URLError(.badURL) }
-        var text = try await HLSNet.text(playlistURL)
-
-        // Master playlist → 选最高码率
-        if text.contains("#EXT-X-STREAM-INF") {
-            guard let variant = M3U8.pickVariant(text, base: playlistURL) else { throw URLError(.cannotParseResponse) }
-            playlistURL = variant
-            text = try await HLSNet.text(playlistURL)
+        guard let startURL = URL(string: it.mediaURL) else { throw URLError(.badURL) }
+        var text: String
+        var base: URL
+        do {
+            (text, base) = try await HLSNet.text(startURL)
+        } catch {
+            if error is CancellationError { throw error }
+            // ⭐ 解析地址可能已过期（带时效 token）→ 用剧集地址重新解析一次
+            guard let fresh = try? await VideoAPI.resolveRealURL(episodeURL: it.episodeKey),
+                  fresh != it.mediaURL, let u = URL(string: fresh) else { throw error }
+            print("🔁 [下载] 原地址失效，已重新解析: \(it.title)")
+            (text, base) = try await HLSNet.text(u)
+            await updateMediaURL(it.id, fresh)
         }
+
+        var hops = 0
+        while text.contains("#EXT-X-STREAM-INF") {
+            hops += 1
+            guard hops <= 3, let variant = M3U8.pickVariant(text, base: base) else {
+                throw URLError(.cannotParseResponse)
+            }
+            (text, base) = try await HLSNet.text(variant)
+        }
+        guard text.contains("#EXTINF") else { throw URLError(.cannotParseResponse) }
+        let fmp4 = text.contains("#EXT-X-MAP")
 
         var out: [String] = []
         var segs: [HLSSegment] = []
         var urlToFile: [String: String] = [:]
-        var keyIdx = 0, mapIdx = 0
+        var keyFiles: [String: String] = [:]
+        var mapFiles: [String: String] = [:]
 
         for rawLine in text.components(separatedBy: .newlines) {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
             if line.isEmpty { continue }
             if line.hasPrefix("#") {
-                if line.hasPrefix("#EXT-X-KEY"), let uri = M3U8.extractURI(line),
-                   let abs = URL(string: uri, relativeTo: playlistURL)?.absoluteURL {
-                    let name = "keys/key_\(keyIdx).key"; keyIdx += 1
-                    let data = try await HLSNet.data(abs)
-                    try data.write(to: dir.appendingPathComponent(name))
-                    out.append(M3U8.replaceURI(line, with: name))
-                } else if line.hasPrefix("#EXT-X-MAP"), let uri = M3U8.extractURI(line),
-                          let abs = URL(string: uri, relativeTo: playlistURL)?.absoluteURL {
-                    let ext = abs.pathExtension.isEmpty ? "mp4" : abs.pathExtension
-                    let name = "segments/init_\(mapIdx).\(ext)"; mapIdx += 1
-                    let data = try await HLSNet.data(abs)
-                    try data.write(to: dir.appendingPathComponent(name))
-                    out.append(M3U8.replaceURI(line, with: name))
-                } else if line.hasPrefix("#EXT-X-ENDLIST") {
-                    continue
-                } else {
-                    out.append(line)
+                if line.hasPrefix("#EXT-X-ENDLIST") { continue }
+                if line.hasPrefix("#EXT-X-PLAYLIST-TYPE") { out.append("#EXT-X-PLAYLIST-TYPE:VOD"); continue }
+                let isKey = line.hasPrefix("#EXT-X-KEY")
+                let isMap = line.hasPrefix("#EXT-X-MAP")
+                guard isKey || isMap, let uri = M3U8.extractURI(line) else { out.append(line); continue }
+                let lower = uri.lowercased()
+                if lower.hasPrefix("data:") { out.append(line); continue }
+                if lower.hasPrefix("skd:") {
+                    throw NSError(domain: "GW", code: -3, userInfo: [NSLocalizedDescriptionKey:
+                        "该视频使用 FairPlay 加密，无法离线下载 / FairPlay protected"])
                 }
+                guard let abs = URL(string: uri, relativeTo: base)?.absoluteURL else { throw URLError(.badURL) }
+                let k = abs.absoluteString
+                if let name = isKey ? keyFiles[k] : mapFiles[k] {
+                    out.append(M3U8.replaceURI(line, with: name)); continue
+                }
+                let name = isKey ? "keys/key_\(keyFiles.count).key"
+                                 : "segments/init_\(mapFiles.count).\(M3U8.initExt(abs))"
+                let data = try await HLSNet.data(abs)
+                guard !data.isEmpty else { throw URLError(.zeroByteResource) }
+                try data.write(to: dir.appendingPathComponent(name), options: .atomic)
+                if isKey { keyFiles[k] = name } else { mapFiles[k] = name }
+                out.append(M3U8.replaceURI(line, with: name))
                 continue
             }
-            guard let abs = URL(string: line, relativeTo: playlistURL)?.absoluteURL else { continue }
+            guard let abs = URL(string: line, relativeTo: base)?.absoluteURL else { throw URLError(.badURL) }
             if let existing = urlToFile[abs.absoluteString] {
                 out.append(existing)
             } else {
-                let ext = abs.pathExtension.isEmpty ? "ts" : abs.pathExtension
-                let name = String(format: "segments/%05d.%@", segs.count, ext)
+                let name = String(format: "segments/%05d.%@", segs.count, M3U8.segmentExt(abs, fmp4: fmp4))
                 urlToFile[abs.absoluteString] = name
                 segs.append(HLSSegment(url: abs, file: name))
                 out.append(name)
@@ -582,10 +838,19 @@ final class HLSDownloadManager: ObservableObject {
             } else { out.insert("#EXT-X-PLAYLIST-TYPE:VOD", at: min(1, out.count)) }
         }
         out.append("#EXT-X-ENDLIST")
-        try out.joined(separator: "\n").write(to: dir.appendingPathComponent("local.m3u8"),
-                                              atomically: true, encoding: .utf8)
+
+        // ⭐ 重建时分片数变了 → 旧编号分片对不上，必须清掉（同数量视为同一份，保留进度）
+        if oldCount > 0, oldCount != segs.count {
+            let segDir = dir.appendingPathComponent("segments")
+            for f in (try? fm.contentsOfDirectory(atPath: segDir.path)) ?? []
+            where f.range(of: #"^\d{5}\."#, options: .regularExpression) != nil {
+                try? fm.removeItem(at: segDir.appendingPathComponent(f))
+            }
+        }
+
+        try out.joined(separator: "\n").write(to: localList, atomically: true, encoding: .utf8)
         let dump = segs.map { [$0.url.absoluteString, $0.file] }
-        try JSONEncoder().encode(dump).write(to: manifest)
+        try JSONEncoder().encode(dump).write(to: manifest, options: .atomic)
 
         let scan = Self.scanExisting(dir, segs)
         await setCounts(id: it.id, total: segs.count, done: scan.count, bytes: scan.bytes)
@@ -597,8 +862,8 @@ final class HLSDownloadManager: ObservableObject {
         var bytes: Int64 = 0
         for s in segs {
             let attrs = try? FileManager.default.attributesOfItem(atPath: dir.appendingPathComponent(s.file).path)
-            let sz = (attrs?[.size] as? Int) ?? 0
-            if sz > 0 { count += 1; bytes += Int64(sz) }
+            let sz = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+            if sz > 0 { count += 1; bytes += sz }
         }
         return (count, bytes)
     }
@@ -627,21 +892,23 @@ final class HLSDownloadManager: ObservableObject {
         let fm = FileManager.default
         let dest = folder.appendingPathComponent(seg.file)
         if let attrs = try? fm.attributesOfItem(atPath: dest.path),
-           let sz = attrs[.size] as? Int, sz > 0 {
-            return                                    // 已存在
+           let sz = attrs[.size] as? NSNumber, sz.int64Value > 0 {
+            return
         }
         var lastErr: Error?
         for attempt in 0..<3 {
             if await isStale(id, token) { throw CancellationError() }
             do {
                 let data = try await HLSNet.data(seg.url)
-                if await isStale(id, token) { throw CancellationError() }   // 下载完再检查一次，避免旧运行写入
+                guard !data.isEmpty else { throw URLError(.zeroByteResource) }
+                if await isStale(id, token) { throw CancellationError() }
                 try data.write(to: dest, options: .atomic)
                 await bump(id, bytes: Int64(data.count))
                 return
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
+                if Task.isCancelled { throw CancellationError() }
                 lastErr = error
                 try? await Task.sleep(nanoseconds: UInt64(400_000_000 * (attempt + 1)))
             }
@@ -649,18 +916,19 @@ final class HLSDownloadManager: ObservableObject {
         throw lastErr ?? URLError(.unknown)
     }
 
-    // MARK: 每秒 tick：测速 + 持久化
+    // MARK: 每秒 tick
     private func tick() {
+        flushProgress()
         for it in items where it.state == .downloading {
             let prev = lastBytes[it.id] ?? it.bytes
-            speeds[it.id] = Double(max(0, it.bytes - prev))
+            let s = Double(max(0, it.bytes - prev))
+            if speeds[it.id] != s { speeds[it.id] = s }
             lastBytes[it.id] = it.bytes
         }
         if items.contains(where: { $0.state == .downloading }) { save(throttled: true) }
         updateActivity()
     }
 
-    /// 下载时禁止 App Nap 与系统休眠
     private func updateActivity() {
         let busy = items.contains { $0.state == .downloading || $0.state == .preparing }
         if busy, activity == nil {
@@ -682,338 +950,5 @@ final class HLSDownloadManager: ObservableObject {
         guard let d = try? Data(contentsOf: stateFile),
               let a = try? JSONDecoder().decode([DownloadItem].self, from: d) else { return }
         items = a
-    }
-}
-
-// MARK: - ⭐ 本机回环 HLS 服务器
-/// Apple 明确不支持 AVPlayer 直接以 file:// 播放 m3u8（会一直卡在加载）。
-/// 这里用 Network.framework 在 127.0.0.1 随机端口起一个极简 HTTP/1.1 静态文件服务器，
-/// 只暴露下载目录，路径带随机令牌，防目录穿越，支持 Range / HEAD / keep-alive。
-/// 需要在 App Sandbox 里勾选「Incoming Connections (Server)」。
-nonisolated final class LocalHLSServer: @unchecked Sendable {
-    static let shared = LocalHLSServer()
-
-    private let queue = DispatchQueue(label: "com.ovideo.local-hls-server", qos: .userInitiated)
-    private let token = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
-
-    // 以下状态只在 queue 上读写
-    private var listener: NWListener?
-    private var isReady = false
-    private var port: UInt16 = 0
-    private var rootURL: URL?
-    private var startSerial = 0
-    private var waiters: [CheckedContinuation<UInt16?, Never>] = []
-    private var connections: [ObjectIdentifier: NWConnection] = [:]
-
-    private static let headerEnd = Data([13, 10, 13, 10])     // \r\n\r\n
-    private static let maxHeaderBytes = 32 * 1024
-    private static let chunkSize = 256 * 1024
-
-    private init() {}
-
-    /// 把下载目录下的文件映射为 http://127.0.0.1:port/token/相对路径
-    func playbackURL(forFile file: URL, root: URL) async -> URL? {
-        let rootStd = root.standardizedFileURL
-        let rootPath = Self.dirPath(rootStd)
-        let filePath = file.standardizedFileURL.path
-        guard filePath.hasPrefix(rootPath) else { return nil }
-        let rel = String(filePath.dropFirst(rootPath.count))
-        guard !rel.isEmpty, let port = await ensureRunning(root: rootStd) else { return nil }
-
-        var allowed = CharacterSet.urlPathAllowed
-        allowed.remove(charactersIn: "/?#;")
-        let encoded = rel.split(separator: "/").map {
-            String($0).addingPercentEncoding(withAllowedCharacters: allowed) ?? String($0)
-        }.joined(separator: "/")
-        return URL(string: "http://127.0.0.1:\(port)/\(token)/\(encoded)")
-    }
-
-    private static func dirPath(_ u: URL) -> String {
-        let p = u.path
-        return p.hasSuffix("/") ? p : p + "/"
-    }
-
-    // MARK: 启动
-    private func ensureRunning(root: URL) async -> UInt16? {
-        await withCheckedContinuation { (cont: CheckedContinuation<UInt16?, Never>) in
-            queue.async {
-                self.rootURL = root
-                if self.isReady, self.port != 0 {
-                    cont.resume(returning: self.port)
-                    return
-                }
-                self.waiters.append(cont)
-                if self.listener == nil { self.startListener() }
-            }
-        }
-    }
-
-    private func startListener() {
-        let params = NWParameters.tcp
-        params.acceptLocalOnly = true
-        params.allowLocalEndpointReuse = true
-        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
-
-        let l: NWListener
-        do {
-            l = try NWListener(using: params)
-        } catch {
-            print("❌ [LocalHLS] 无法创建监听：\(error)（请确认 App Sandbox 已勾选 Incoming Connections (Server)）")
-            finishWaiters(nil)
-            return
-        }
-        listener = l
-        l.stateUpdateHandler = { [weak self] state in self?.listenerStateChanged(state) }
-        l.newConnectionHandler = { [weak self] conn in self?.accept(conn) }
-        l.start(queue: queue)
-
-        // 启动超时保护：避免播放器永远等端口
-        startSerial += 1
-        let serial = startSerial
-        queue.asyncAfter(deadline: .now() + 3) { [weak self] in
-            guard let self, serial == self.startSerial, !self.isReady, self.listener != nil else { return }
-            print("❌ [LocalHLS] 启动超时")
-            self.resetListener()
-            self.finishWaiters(nil)
-        }
-    }
-
-    private func listenerStateChanged(_ state: NWListener.State) {
-        switch state {
-        case .ready:
-            isReady = true
-            port = listener?.port?.rawValue ?? 0
-            print("✅ [LocalHLS] 127.0.0.1:\(port)")
-            finishWaiters(port == 0 ? nil : port)
-        case .failed(let e):
-            print("❌ [LocalHLS] 监听失败：\(e)")
-            resetListener()
-            finishWaiters(nil)
-        case .waiting(let e):
-            print("⚠️ [LocalHLS] 等待中：\(e)")
-        default:
-            break
-        }
-    }
-
-    private func resetListener() {
-        listener?.stateUpdateHandler = nil
-        listener?.newConnectionHandler = nil
-        listener?.cancel()
-        listener = nil
-        isReady = false
-        port = 0
-    }
-
-    private func finishWaiters(_ p: UInt16?) {
-        let ws = waiters
-        waiters.removeAll()
-        ws.forEach { $0.resume(returning: p) }
-    }
-
-    // MARK: 连接
-    private func accept(_ conn: NWConnection) {
-        let id = ObjectIdentifier(conn)
-        connections[id] = conn
-        conn.stateUpdateHandler = { [weak self] state in
-            guard let self else { return }
-            switch state {
-            case .failed:
-                self.connections[id]?.cancel()
-                self.connections[id] = nil
-            case .cancelled:
-                self.connections[id] = nil
-            default:
-                break
-            }
-        }
-        conn.start(queue: queue)
-        process(conn, buffer: Data())
-    }
-
-    /// 先看缓冲里有没有完整请求头，没有再继续收
-    private func process(_ conn: NWConnection, buffer: Data) {
-        if let r = buffer.range(of: Self.headerEnd) {
-            let head = Data(buffer[buffer.startIndex..<r.lowerBound])
-            let rest = Data(buffer[r.upperBound...])
-            handle(conn, head: head) { [weak self] keepAlive in
-                if keepAlive, let self { self.process(conn, buffer: rest) } else { conn.cancel() }
-            }
-            return
-        }
-        if buffer.count > Self.maxHeaderBytes { conn.cancel(); return }
-
-        conn.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { [weak self] data, _, isComplete, error in
-            guard let self else { conn.cancel(); return }
-            var buf = buffer
-            if let data, !data.isEmpty {
-                buf.append(data)
-            } else if error != nil || isComplete {
-                conn.cancel(); return
-            }
-            self.process(conn, buffer: buf)
-        }
-    }
-
-    private func handle(_ conn: NWConnection, head: Data, next: @escaping @Sendable (Bool) -> Void) {
-        let text = String(decoding: head, as: UTF8.self)
-        var lines = text.components(separatedBy: "\r\n")
-        let requestLine = lines.isEmpty ? "" : lines.removeFirst()
-        let parts = requestLine.split(separator: " ")
-        guard parts.count >= 3 else {
-            return respond(conn, 400, "Bad Request", keepAlive: false, next)
-        }
-        let method = parts[0].uppercased()
-        var headers: [String: String] = [:]
-        for line in lines {
-            guard let i = line.firstIndex(of: ":") else { continue }
-            let k = line[..<i].trimmingCharacters(in: .whitespaces).lowercased()
-            let v = line[line.index(after: i)...].trimmingCharacters(in: .whitespaces)
-            headers[k] = v
-        }
-        let keepAlive = parts[2].uppercased() == "HTTP/1.1"
-            && headers["connection"]?.lowercased() != "close"
-
-        guard method == "GET" || method == "HEAD" else {
-            return respond(conn, 405, "Method Not Allowed", keepAlive: false, next)
-        }
-        guard let file = resolveFile(String(parts[1])) else {
-            return respond(conn, 404, "Not Found", keepAlive: keepAlive, next)
-        }
-        let attrs = try? FileManager.default.attributesOfItem(atPath: file.path)
-        let size = (attrs?[.size] as? NSNumber)?.uint64Value ?? 0
-
-        var start: UInt64 = 0
-        var length = size
-        var status = "200 OK"
-        var extra = ""
-        if let rh = headers["range"] {
-            guard let r = Self.parseRange(rh, size: size) else {
-                let h = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */\(size)\r\n"
-                      + "Content-Length: 0\r\nConnection: close\r\n\r\n"
-                conn.send(content: Data(h.utf8), completion: .contentProcessed { _ in next(false) })
-                return
-            }
-            start = r.start
-            length = r.end - r.start + 1
-            status = "206 Partial Content"
-            extra = "Content-Range: bytes \(r.start)-\(r.end)/\(size)\r\n"
-        }
-
-        var fileHandle: FileHandle?
-        if method == "GET", length > 0 {
-            guard let h = try? FileHandle(forReadingFrom: file) else {
-                return respond(conn, 500, "Internal Server Error", keepAlive: false, next)
-            }
-            do { try h.seek(toOffset: start) } catch {
-                try? h.close()
-                return respond(conn, 500, "Internal Server Error", keepAlive: false, next)
-            }
-            fileHandle = h
-        }
-
-        let header = "HTTP/1.1 \(status)\r\n"
-            + "Content-Type: \(Self.mime(for: file))\r\n"
-            + "Content-Length: \(length)\r\n"
-            + "Accept-Ranges: bytes\r\n"
-            + "Cache-Control: no-store\r\n"
-            + extra
-            + "Connection: \(keepAlive ? "keep-alive" : "close")\r\n\r\n"
-
-        let fh = fileHandle
-        let total = length
-        conn.send(content: Data(header.utf8), completion: .contentProcessed { [weak self] err in
-            guard err == nil, let self else { try? fh?.close(); next(false); return }
-            guard let fh else { next(keepAlive); return }
-            self.stream(conn, fh, remaining: total) { ok in next(ok && keepAlive) }
-        })
-    }
-
-    /// 分块发送文件，避免大文件整块读进内存
-    private func stream(_ conn: NWConnection, _ fh: FileHandle, remaining: UInt64,
-                        done: @escaping @Sendable (Bool) -> Void) {
-        if remaining == 0 { try? fh.close(); done(true); return }
-        let n = Int(min(remaining, UInt64(Self.chunkSize)))
-        let chunk: Data
-        do { chunk = try fh.read(upToCount: n) ?? Data() } catch {
-            try? fh.close(); done(false); return
-        }
-        if chunk.isEmpty { try? fh.close(); done(false); return }
-        let left = remaining - UInt64(chunk.count)
-        conn.send(content: chunk, completion: .contentProcessed { [weak self] err in
-            guard err == nil, let self else { try? fh.close(); done(false); return }
-            self.stream(conn, fh, remaining: left, done: done)
-        })
-    }
-
-    private func respond(_ conn: NWConnection, _ code: Int, _ reason: String, keepAlive: Bool,
-                         _ next: @escaping @Sendable (Bool) -> Void) {
-        let h = "HTTP/1.1 \(code) \(reason)\r\nContent-Length: 0\r\n"
-              + "Connection: \(keepAlive ? "keep-alive" : "close")\r\n\r\n"
-        conn.send(content: Data(h.utf8), completion: .contentProcessed { err in
-            next(err == nil && keepAlive)
-        })
-    }
-
-    // MARK: 工具
-    /// 路径 → 本地文件（校验令牌、禁止 .. 穿越、只允许下载目录内的普通文件）
-    private func resolveFile(_ target: String) -> URL? {
-        guard let root = rootURL else { return nil }
-        var path = Substring(target)
-        if let q = path.firstIndex(where: { $0 == "?" || $0 == "#" }) { path = path[..<q] }
-        let comps = path.split(separator: "/").map(String.init)
-        guard comps.count >= 2, comps[0] == token else { return nil }
-
-        var url = root
-        for raw in comps.dropFirst() {
-            guard let c = raw.removingPercentEncoding, !c.isEmpty, c != ".", c != "..",
-                  !c.contains("/"), !c.contains("\u{0}") else { return nil }
-            url.appendPathComponent(c, isDirectory: false)
-        }
-        guard url.standardizedFileURL.path.hasPrefix(Self.dirPath(root)) else { return nil }
-        var isDir: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir),
-              !isDir.boolValue else { return nil }
-        return url
-    }
-
-    /// 解析 Range：返回 nil 表示无法满足（416）；无法识别的写法按整文件处理
-    private static func parseRange(_ header: String, size: UInt64) -> (start: UInt64, end: UInt64)? {
-        guard size > 0 else { return nil }
-        let full = (start: UInt64(0), end: size - 1)
-        guard header.lowercased().hasPrefix("bytes=") else { return full }
-        let spec = header.dropFirst(6).split(separator: ",").first
-            .map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
-        let ab = spec.split(separator: "-", omittingEmptySubsequences: false)
-        guard ab.count == 2 else { return full }
-
-        if ab[0].isEmpty {                                   // bytes=-N（末尾 N 字节）
-            guard let n = UInt64(ab[1]), n > 0 else { return nil }
-            let len = min(n, size)
-            return (size - len, size - 1)
-        }
-        guard let s = UInt64(ab[0]), s < size else { return nil }
-        var e = size - 1
-        if !ab[1].isEmpty {
-            guard let x = UInt64(ab[1]), x >= s else { return nil }
-            e = min(x, size - 1)
-        }
-        return (s, e)
-    }
-
-    private static func mime(for url: URL) -> String {
-        switch url.pathExtension.lowercased() {
-        case "m3u8", "m3u":               return "application/vnd.apple.mpegurl"
-        case "ts", "mts", "m2ts":         return "video/mp2t"
-        case "mp4", "m4s", "m4v", "cmfv": return "video/mp4"
-        case "m4a", "cmfa":               return "audio/mp4"
-        case "aac":                       return "audio/aac"
-        case "mp3":                       return "audio/mpeg"
-        case "vtt", "webvtt":             return "text/vtt"
-        case "key", "bin":                return "application/octet-stream"
-        default:
-            // 有的源把 ts 分片伪装成 .jpg/.png/.html 等扩展名，按 ts 返回
-            return url.path.contains("/segments/") ? "video/mp2t" : "application/octet-stream"
-        }
     }
 }

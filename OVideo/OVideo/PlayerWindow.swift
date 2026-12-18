@@ -107,14 +107,8 @@ struct WindowAccessor: NSViewRepresentable {
 @MainActor
 final class PlayerModel: ObservableObject {
 
-    /// ⭐ 播放状态机：把「意图」和「实际状态」彻底分开
     enum Phase: Equatable {
-        case idle       // 空
-        case loading    // 首次解析 / 起播中
-        case playing    // 真正在出画面
-        case buffering  // 想播但卡住了（网络/解码/seek）
-        case paused     // 用户主动暂停或播完
-        case failed     // 出错
+        case idle, loading, playing, buffering, paused, failed
     }
 
     let player = AVPlayer()
@@ -126,19 +120,12 @@ final class PlayerModel: ObservableObject {
     @Published var current: EpisodeItem?
     @Published var isLocal = false
 
-    /// 真正在出画面（用于：控制栏自动隐藏、防休眠判断）
     @Published var isPlaying = false
-    /// ⭐ 用户「想播」的意图（用于：播放/暂停按钮图标）—— 卡顿时依然为 true
     @Published var intendsToPlay = false
-    /// ⭐ 正在卡顿 / 缓冲
     @Published var isBuffering = false
-    /// ⭐ 去抖后真正显示的转圈（避免 seek 时闪一下）
     @Published var showBusySpinner = false
-    /// ⭐ 卡了较久 → 提示网络可能有问题
     @Published var slowNetwork = false
-    /// ⭐ 卡太久 → 给用户手动"重新加载"按钮
     @Published var offerManualRetry = false
-    /// ⭐ 用户手动关掉了加载/缓冲浮窗（恢复正常播放后自动复位）
     @Published var busyOverlayDismissed = false
 
     @Published var currentTime: Double = 0
@@ -170,15 +157,19 @@ final class PlayerModel: ObservableObject {
     private var sleepToken: NSObjectProtocol?
     private var episodeKey = ""
     private var lastSavedAt: Double = -100
-    /// 每次 load 调用 +1（作废过期的异步解析）
     private var loadGeneration = 0
-    /// ⭐ 每次真正替换 AVPlayerItem +1（丢弃旧 item 迟到的回调）
     private var itemGeneration = 0
+    private var didHandleReady = false
 
-    /// 用户意图（唯一真源）
     private var wantsPlayback = false
-    /// 起播/恢复时要跳到的位置
     private var pendingStart: Double?
+
+    // ⭐ 追逐式 seek（Apple QA1820）：同一时刻只有一个 seek 在跑，跑完再追最新目标
+    private var isSeekInProgress = false
+    private var chaseTarget: Double?
+    private var chaseTolerance: CMTime = .zero
+    private var seekTarget: Double?
+    private var lastKickAt = Date.distantPast
 
     // 卡顿看门狗
     private var watchdog: Task<Void, Never>?
@@ -187,15 +178,19 @@ final class PlayerModel: ObservableObject {
     private var lastRecoveryAt = Date.distantPast
     private var isRecovering = false
 
-    // 时间线
-    private let spinnerDelay: UInt64        = 350_000_000      // 0.35s 后才转圈
-    private let slowHintDelay: UInt64       = 5_650_000_000    // 累计 ~6s 提示网络慢
-    private let autoRecoverDelay: UInt64    = 9_000_000_000    // 累计 ~15s 自动自愈
-    private let manualRetryDelay: UInt64    = 10_000_000_000   // 累计 ~25s 给手动按钮
-    private let loadTimeout: UInt64         = 20_000_000_000   // 起播超过 20s 给手动按钮
+    private let spinnerDelay: UInt64        = 350_000_000
+    private let slowHintDelay: UInt64       = 5_650_000_000
+    private let autoRecoverDelay: UInt64    = 9_000_000_000
+    private let manualRetryDelay: UInt64    = 10_000_000_000
+    private let loadTimeout: UInt64         = 20_000_000_000
 
-    /// UI 用的"当前时间"（拖动时显示拖动位置）
-    var displayTime: Double { isScrubbing ? scrubTime : currentTime }
+    /// 本地包精确 seek（解码在本机，代价很小）；在线放宽一点，减少等待
+    private var commitTolerance: CMTime {
+        CMTime(seconds: isLocal ? 0.25 : 1.0, preferredTimescale: 600)
+    }
+
+    /// UI 用的"当前时间"：拖动中显示拖动位置；seek 进行中显示目标位置（连按快捷键可正确累加）
+    var displayTime: Double { isScrubbing ? scrubTime : (seekTarget ?? currentTime) }
 
     init() {
         player.volume = VolumeStore.value
@@ -210,7 +205,6 @@ final class PlayerModel: ObservableObject {
     }
 
     // MARK: - 载入
-    /// - Parameter inPlace: 原地重载（自愈用）：先拿到新地址再替换画面；拿不到就保留旧画面，不报错
     func load(payload p: PlayPayload,
               episode: EpisodeItem,
               startAt: Double? = nil,
@@ -226,8 +220,9 @@ final class PlayerModel: ObservableObject {
             episodeKey = episode.url
             teardownItemObservers()
             stopWatchdog()
+            resetSeekState()
             player.pause()
-            wantsPlayback = false          // 起播前意图归零，readyToPlay 后再置 true
+            wantsPlayback = false
             loading = true; error = nil
             busyOverlayDismissed = false
             currentTime = 0; duration = 0; bufferedTime = 0
@@ -238,7 +233,6 @@ final class PlayerModel: ObservableObject {
             startLoadWatch(gen)
         }
 
-        // 1) 拿地址（离线 → 本机回环服务器；在线 → 解析）
         let target: URL
         let local: Bool
         if let u = await HLSDownloadManager.shared.localPlaybackURL(forEpisodeKey: episode.url) {
@@ -247,7 +241,7 @@ final class PlayerModel: ObservableObject {
         } else {
             do {
                 let real = try await VideoAPI.resolveRealURL(episodeURL: episode.url)
-                guard gen == loadGeneration else { return }      // 已被更新的 load 取代
+                guard gen == loadGeneration else { return }
                 guard let u = URL(string: real) else {
                     if !inPlace { fail(with: T("无法播放", "Unable to play")) }
                     return
@@ -255,14 +249,13 @@ final class PlayerModel: ObservableObject {
                 target = u; local = false
             } catch {
                 guard gen == loadGeneration else { return }
-                if inPlace { return }                            // ⭐ 自愈拿不到新地址：保留旧画面，交给看门狗
-                if Self.isCancellation(error) { return }         // 窗口关闭等主动取消
+                if inPlace { return }
+                if Self.isCancellation(error) { return }
                 fail(with: error.localizedDescription)
                 return
             }
         }
 
-        // 2) 原地重载：直到此刻才真正丢掉旧画面
         if inPlace {
             payload = p; current = episode
             episodeKey = episode.url
@@ -285,10 +278,15 @@ final class PlayerModel: ObservableObject {
         itemGeneration += 1
         let ig = itemGeneration
         let key = episode.url
+        didHandleReady = false
+        resetSeekState()
 
         let item = AVPlayerItem(asset: AVURLAsset(url: url))
-        if !local { item.preferredForwardBufferDuration = 10 }
-        player.automaticallyWaitsToMinimizeStalling = !local
+        // ⭐ 本地：前向缓冲放大（回环服务器毫秒级回填），向前跳基本都落在缓冲区内
+        item.preferredForwardBufferDuration = local ? 30 : 10
+        // ⭐ 关键修复：本地也必须为 true。为 false 时 seek 出缓冲区后 AVPlayer 会把 rate 置 0 且不会自动恢复，
+        //   这就是"快退几次就卡住、要等很久才恢复"的根因。起播 / 恢复改用 playImmediately 跳过等待
+        player.automaticallyWaitsToMinimizeStalling = true
         player.replaceCurrentItem(with: item)
 
         statusObs = item.observe(\.status, options: [.new, .initial]) { [weak self] observed, _ in
@@ -301,17 +299,23 @@ final class PlayerModel: ObservableObject {
             }
         }
 
-        // ⭐ 缓冲相关 KVO：在进入 Task 之前解除 weak 绑定，避免 Swift 6 报错
         bufferEmptyObs = item.observe(\.isPlaybackBufferEmpty, options: [.new]) { [weak self] _, _ in
             guard let self else { return }
-            Task { @MainActor in self.recomputePhase() }
+            Task { @MainActor in
+                guard ig == self.itemGeneration else { return }
+                self.recomputePhase()
+            }
         }
-        keepUpObs = item.observe(\.isPlaybackLikelyToKeepUp, options: [.new]) { [weak self] _, _ in
+        keepUpObs = item.observe(\.isPlaybackLikelyToKeepUp, options: [.new]) { [weak self] observed, _ in
             guard let self else { return }
-            Task { @MainActor in self.recomputePhase() }
+            let likely = observed.isPlaybackLikelyToKeepUp
+            Task { @MainActor in
+                guard ig == self.itemGeneration else { return }
+                self.recomputePhase()
+                if likely { self.kickIfStalled() }      // ⭐ 数据够了就立刻续播，不等看门狗
+            }
         }
 
-        // ⭐ 0.2s 一次：驱动进度条 / 缓冲 / 断点续播存档
         timeObs = player.addPeriodicTimeObserver(
             forInterval: CMTime(seconds: 0.2, preferredTimescale: 600), queue: .main) { [weak self] t in
                 guard let self else { return }
@@ -334,14 +338,16 @@ final class PlayerModel: ObservableObject {
             }
         }
 
-        // ⭐ 卡顿通知
         stallObs = NotificationCenter.default.addObserver(forName: .AVPlayerItemPlaybackStalled,
                                                          object: item, queue: .main) { [weak self] _ in
             guard let self else { return }
-            Task { @MainActor in self.recomputePhase() }
+            Task { @MainActor in
+                guard ig == self.itemGeneration else { return }
+                self.recomputePhase()
+                self.kickIfStalled()
+            }
         }
 
-        // ⭐ 播放中断通知
         failEndObs = NotificationCenter.default.addObserver(forName: .AVPlayerItemFailedToPlayToEndTime,
                                                            object: item, queue: .main) { [weak self] note in
             guard let self else { return }
@@ -361,19 +367,31 @@ final class PlayerModel: ObservableObject {
     private func handleStatus(_ status: AVPlayerItem.Status, errorText: String?, episodeKey: String) {
         switch status {
         case .readyToPlay:
+            guard !didHandleReady else { recomputePhase(); return }   // 同一 item 只起播一次
+            didHandleReady = true
             loading = false
             if let d = player.currentItem?.duration.seconds, d.isFinite, d > 0 { duration = d }
 
             let saved = PositionStore.load(episodeKey)
-            let startAt = pendingStart ?? (saved > 5 ? saved : 0)
+            var startAt = pendingStart ?? (saved > 5 ? saved : 0)
             pendingStart = nil
+            if duration > 0, startAt > duration - 10 { startAt = 0 }
             if startAt > 1 {
-                player.seek(to: CMTime(seconds: startAt, preferredTimescale: 600))
                 currentTime = startAt
+                requestSeek(to: startAt, tolerance: commitTolerance, savePosition: false)
             }
             resumePlayback()
         case .failed:
-            fail(with: errorText ?? T("播放失败", "Playback failed"))
+            // ⭐ 先自动重建一次（本地：服务器端口可能已变；在线：地址可能过期），再失败才报错
+            if recoveryAttempts < 1, let p = payload, let ep = current {
+                recoveryAttempts += 1
+                lastRecoveryAt = Date()
+                let at = displayTime
+                Task { await self.load(payload: p, episode: ep, startAt: at > 1 ? at : nil,
+                                       resetRecovery: false, record: false) }
+            } else {
+                fail(with: errorText ?? T("播放失败", "Playback failed"))
+            }
         default:
             recomputePhase()
         }
@@ -383,13 +401,12 @@ final class PlayerModel: ObservableObject {
         loading = false
         error = msg
         wantsPlayback = false
-        player.pause()                 // ⭐ 报错就停，避免浮窗下面还在出声
+        player.pause()
         cancelLoadWatch()
         stopWatchdog()
         recomputePhase()
     }
 
-    /// ⭐ 用户关闭错误浮窗
     func dismissError() {
         guard error != nil else { return }
         error = nil
@@ -401,23 +418,28 @@ final class PlayerModel: ObservableObject {
         }
     }
 
-    /// ⭐ 用户关闭加载/缓冲浮窗（后台自愈照常进行）
     func dismissBusyOverlay() {
         busyOverlayDismissed = true
     }
 
     private func tick(_ sec: Double) {
         guard sec.isFinite else { return }
-        if !isScrubbing { currentTime = sec }
+        // ⭐ seek 进行中不要用播放器的旧时间覆盖目标，否则连按快捷键基准会乱
+        if !isScrubbing, !isSeekInProgress, abs(sec - currentTime) > 0.01 { currentTime = sec }
         if let item = player.currentItem {
             let d = item.duration.seconds
             if d.isFinite, d > 0, abs(d - duration) > 0.5 { duration = d }
-            if let r = item.loadedTimeRanges.last?.timeRangeValue {
-                let end = r.start.seconds + r.duration.seconds
-                if end.isFinite { bufferedTime = end }
+            // ⭐ 只显示「包含当前位置」的那段缓冲
+            var buf = 0.0
+            for v in item.loadedTimeRanges {
+                let r = v.timeRangeValue
+                let s = r.start.seconds, e = CMTimeRangeGetEnd(r).seconds
+                guard s.isFinite, e.isFinite else { continue }
+                if sec >= s - 1, sec <= e + 1 { buf = e; break }
             }
+            if abs(buf - bufferedTime) > 0.2 { bufferedTime = buf }
         }
-        if abs(sec - lastSavedAt) >= 5 {
+        if !isSeekInProgress, abs(sec - lastSavedAt) >= 5 {
             lastSavedAt = sec
             PositionStore.save(sec, episodeKey)
         }
@@ -425,7 +447,6 @@ final class PlayerModel: ObservableObject {
             let active = p.isPictureInPictureActive
             if active != isPiPActive { isPiPActive = active }
         }
-        // 连续顺畅播放一段时间后，重置自愈计数
         if phase == .playing, recoveryAttempts > 0,
            Date().timeIntervalSince(lastRecoveryAt) > 20 {
             recoveryAttempts = 0
@@ -450,11 +471,16 @@ final class PlayerModel: ObservableObject {
         if wantsPlayback { pausePlayback() } else { resumePlayback() }
     }
 
+    /// 本地：立即按目标倍速播放（不等缓冲判定）；在线：设 rate，交给 AVPlayer 防卡顿策略
+    private func applyRate() {
+        let r = SpeedStore.rate
+        if isLocal { player.playImmediately(atRate: r) } else { player.rate = r }
+    }
+
     private func resumePlayback() {
         guard error == nil else { return }
         wantsPlayback = true
-        player.play()
-        player.rate = SpeedStore.rate
+        applyRate()
         rate = SpeedStore.rate
         recomputePhase()
     }
@@ -465,34 +491,97 @@ final class PlayerModel: ObservableObject {
         recomputePhase()
     }
 
+    private var nearEnd: Bool { duration > 0 && displayTime >= duration - 0.6 }
+
+    /// ⭐ 想播但播放器停着（停顿被系统置 rate=0）→ 立刻续上（限频 0.5s，避免死循环）
+    private func kickIfStalled() {
+        guard wantsPlayback, error == nil, !loading, !isSeekInProgress, !nearEnd,
+              player.currentItem?.status == .readyToPlay,
+              player.timeControlStatus == .paused,
+              Date().timeIntervalSince(lastKickAt) > 0.5 else { return }
+        lastKickAt = Date()
+        applyRate()
+    }
+
+    /// 本地包等待太久：强制立即播放
+    private func forceKick() {
+        guard wantsPlayback, error == nil, !loading, !isSeekInProgress, !nearEnd,
+              player.currentItem?.status == .readyToPlay else { return }
+        lastKickAt = Date()
+        player.playImmediately(atRate: SpeedStore.rate)
+    }
+
     func setRate(_ r: Float) {
         SpeedStore.rate = r
         rate = r
-        if wantsPlayback { player.rate = r }
+        if wantsPlayback { applyRate() }
     }
 
-    /// 相对跳转（±15 秒 / ±5 秒）
     func seek(by delta: Double) { seek(to: displayTime + delta) }
 
     func seek(to t: Double) {
+        requestSeek(to: t, tolerance: commitTolerance, savePosition: true)
+    }
+
+    private func requestSeek(to t: Double, tolerance: CMTime, savePosition: Bool) {
+        guard let item = player.currentItem else { return }
         let upper = duration > 1 ? duration - 0.3 : max(t, 0)
         let clamped = min(max(0, t), upper)
-        currentTime = clamped
-        player.seek(to: CMTime(seconds: clamped, preferredTimescale: 600)) { [weak self] _ in
-            guard let self else { return }
-            Task { @MainActor in self.recomputePhase() }
+        if savePosition { PositionStore.save(clamped, episodeKey); lastSavedAt = clamped }
+        // 还没就绪：记下来，起播时再跳
+        guard item.status == .readyToPlay, !loading else {
+            pendingStart = clamped
+            currentTime = clamped
+            return
         }
-        PositionStore.save(clamped, episodeKey)
-        lastSavedAt = clamped
+        seekTarget = clamped
+        currentTime = clamped
+        chaseTarget = clamped
+        chaseTolerance = tolerance
+        if !isSeekInProgress { runChaseSeek() }
         recomputePhase()
     }
 
-    /// 拖动进度条时的实时预览（不真正 seek，拖完再跳）
-    func previewScrub(_ t: Double) { isScrubbing = true; scrubTime = t }
+    private func runChaseSeek() {
+        guard let target = chaseTarget, player.currentItem != nil else { finishSeek(); return }
+        chaseTarget = nil
+        isSeekInProgress = true
+        let ig = itemGeneration
+        let tol = chaseTolerance
+        player.seek(to: CMTime(seconds: target, preferredTimescale: 600),
+                    toleranceBefore: tol, toleranceAfter: tol) { [weak self] _ in
+            guard let self else { return }
+            Task { @MainActor in
+                guard ig == self.itemGeneration else { return }
+                if let next = self.chaseTarget, abs(next - target) < 0.01 { self.chaseTarget = nil }
+                if self.chaseTarget != nil { self.runChaseSeek() } else { self.finishSeek() }
+            }
+        }
+    }
+
+    private func finishSeek() {
+        isSeekInProgress = false
+        seekTarget = nil
+        kickIfStalled()
+        recomputePhase()
+    }
+
+    private func resetSeekState() {
+        isSeekInProgress = false
+        chaseTarget = nil
+        seekTarget = nil
+    }
+
+    /// 拖动预览：本地包实时跳画面（像本地 mp4 一样），在线只预览时间不 seek（省流量）
+    func previewScrub(_ t: Double) {
+        isScrubbing = true
+        scrubTime = t
+        if isLocal { requestSeek(to: t, tolerance: .positiveInfinity, savePosition: false) }
+    }
     func endScrub(_ t: Double) {
         scrubTime = t
-        seek(to: t)
         isScrubbing = false
+        seek(to: t)
     }
 
     func setVolume(_ v: Float) {
@@ -505,7 +594,7 @@ final class PlayerModel: ObservableObject {
     func nudgeVolume(_ d: Float) { setVolume(volume + d) }
     func toggleMute() { isMuted.toggle(); player.isMuted = isMuted }
 
-    // MARK: - ⭐ 状态机
+    // MARK: - 状态机
     private func observeTimeControlStatus() {
         tcsObs = player.observe(\.timeControlStatus, options: [.new, .initial]) { [weak self] _, _ in
             guard let self else { return }
@@ -518,7 +607,6 @@ final class PlayerModel: ObservableObject {
     }
 
     private func recomputePhase() {
-        // ⭐ 兜底：报错后画面其实又播起来了 → 自动收起错误浮窗
         if error != nil, player.timeControlStatus == .playing,
            player.currentItem?.status == .readyToPlay {
             error = nil
@@ -546,7 +634,6 @@ final class PlayerModel: ObservableObject {
         }
 
         let cameFromLoading = (phase == .loading)
-
         if phase != newPhase { phase = newPhase }
 
         let playing = (newPhase == .playing)
@@ -558,14 +645,14 @@ final class PlayerModel: ObservableObject {
         let buffering = (newPhase == .buffering)
         if isBuffering != buffering {
             isBuffering = buffering
-            if buffering {
-                startWatchdog(immediate: cameFromLoading)
-            } else {
-                stopWatchdog()
-            }
+            if buffering { startWatchdog(immediate: cameFromLoading) } else { stopWatchdog() }
         }
 
-        // ⭐ 只要真正出画面了，所有加载/缓冲/重试提示一律收起
+        // ⭐ 想播却处于 paused（被系统停顿）→ 下一拍立即续播
+        if buffering, player.timeControlStatus == .paused, !isSeekInProgress {
+            Task { @MainActor [weak self] in self?.kickIfStalled() }
+        }
+
         if playing {
             if showBusySpinner { showBusySpinner = false }
             if slowNetwork { slowNetwork = false }
@@ -576,10 +663,11 @@ final class PlayerModel: ObservableObject {
         updateSleepAssertion()
     }
 
-    // MARK: - ⭐ 卡顿看门狗
+    // MARK: - 卡顿看门狗
     private func startWatchdog(immediate: Bool) {
         watchdog?.cancel()
         if immediate { showBusySpinner = true }
+        let local = isLocal
         watchdog = Task { @MainActor [weak self] in
             guard let self else { return }
 
@@ -589,14 +677,32 @@ final class PlayerModel: ObservableObject {
                 self.showBusySpinner = true
             }
 
+            if local {
+                // ⭐ 本地包：数据就在本机，卡住一定是播放器状态问题 → 快速逐级自救
+                try? await Task.sleep(nanoseconds: 900_000_000)
+                guard !Task.isCancelled, self.isBuffering else { return }
+                self.forceKick()
+
+                try? await Task.sleep(nanoseconds: 2_500_000_000)
+                guard !Task.isCancelled, self.isBuffering else { return }
+                self.scheduleRecovery(hard: false)
+
+                try? await Task.sleep(nanoseconds: 3_500_000_000)
+                guard !Task.isCancelled, self.isBuffering else { return }
+                self.scheduleRecovery(hard: true)
+
+                try? await Task.sleep(nanoseconds: 6_000_000_000)
+                guard !Task.isCancelled, self.isBuffering else { return }
+                self.offerManualRetry = true
+                return
+            }
+
             try? await Task.sleep(nanoseconds: self.slowHintDelay)
             guard !Task.isCancelled, self.isBuffering else { return }
             self.slowNetwork = true
 
             try? await Task.sleep(nanoseconds: self.autoRecoverDelay)
             guard !Task.isCancelled, self.isBuffering else { return }
-            // ⭐ 自愈放到独立任务里：否则 load() 里的 stopWatchdog() 会把正在执行自愈的自己取消掉，
-            //    导致网络请求被取消 → 误报错误浮窗，而旧画面在下面继续播放
             self.scheduleRecovery(hard: self.recoveryAttempts >= 1)
 
             try? await Task.sleep(nanoseconds: self.manualRetryDelay)
@@ -612,7 +718,6 @@ final class PlayerModel: ObservableObject {
         if offerManualRetry { offerManualRetry = false }
     }
 
-    /// 起播超时：一直卡在「正在加载」时给出手动按钮
     private func startLoadWatch(_ gen: Int) {
         loadWatch?.cancel()
         let delay = loadTimeout
@@ -638,29 +743,25 @@ final class PlayerModel: ObservableObject {
     }
 
     private func recoverNow(hard: Bool) async {
-        guard !isRecovering, let p = payload, let ep = current else { return }
+        guard !isRecovering, error == nil, let p = payload, let ep = current else { return }
         isRecovering = true
         defer { isRecovering = false }
         recoveryAttempts += 1
         lastRecoveryAt = Date()
-        let at = currentTime
+        let at = displayTime
 
-        if hard && !isLocal {
+        if hard {
+            // 本地也走原地重载：会重新取回环地址（服务器重启 / 端口变化都能自愈），代价极小
             await load(payload: p, episode: ep, startAt: at > 1 ? at : nil,
                        resetRecovery: false, record: false, inPlace: true)
         } else {
-            player.pause()
-            player.seek(to: CMTime(seconds: at, preferredTimescale: 600)) { [weak self] _ in
-                guard let self else { return }
-                Task { @MainActor in self.resumePlayback() }
-            }
+            requestSeek(to: at, tolerance: commitTolerance, savePosition: false)   // seek 完成后会自动续播
         }
     }
 
-    /// UI 上的"重新加载"
     func retryNow() {
         guard let p = payload, let ep = current else { return }
-        let at = currentTime
+        let at = displayTime
         offerManualRetry = false
         Task { await load(payload: p, episode: ep, startAt: at > 1 ? at : nil,
                           resetRecovery: true, record: false) }
@@ -700,14 +801,15 @@ final class PlayerModel: ObservableObject {
 
     // MARK: - 清理
     func stop() {
-        loadGeneration += 1      // 作废尚未完成的 load
-        itemGeneration += 1      // 作废旧 item 的迟到回调
+        loadGeneration += 1
+        itemGeneration += 1
         wantsPlayback = false
         player.pause()
         if let p = pip, p.isPictureInPictureActive { p.stopPictureInPicture() }
         teardownItemObservers()
         stopWatchdog()
         cancelLoadWatch()
+        resetSeekState()
         releaseSleepAssertion()
         player.replaceCurrentItem(with: nil)
         pip = nil
